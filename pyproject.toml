@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "opami-protect-litellm"
+dynamic = ["version"]
+description = "Opami Protect for the LiteLLM gateway: replaces private data with labels before the model call and puts the real values back in the answer."
+keywords = ["litellm", "guardrail", "pii", "redaction", "llm", "privacy", "gdpr", "pseudonymisation", "placeholders"]
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["httpx>=0.27,<1", "cryptography>=42"]
+authors = [{ name = "Opami" }]
+classifiers = [
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Topic :: Security",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+
+[project.optional-dependencies]
+redis = ["redis>=5"]
+litellm = ["litellm[proxy]>=1.112"]
+
+[project.urls]
+Homepage = "https://console.opami.ai/docs"
+Documentation = "https://console.opami.ai/docs"
+Benchmark = "https://bench.opami.ai"
+Repository = "https://github.com/opamiai/opami-protect-litellm"
+
+[tool.hatch.version]
+path = "opami_guardrail.py"
+
+[tool.hatch.build.targets.wheel]
+include = ["opami_guardrail.py"]
+
+[tool.hatch.build.targets.sdist]
+include = ["opami_guardrail.py", "test_opami_guardrail.py", "compat/*.py", "compat/RESULTS.md", "config.example.yaml", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]

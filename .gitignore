@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+compat/.venvs/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+compat/result.json

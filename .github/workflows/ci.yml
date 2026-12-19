@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.9"
+      - run: uv python install ${{ matrix.python-version }}
+      - run: uv venv --python ${{ matrix.python-version }}
+      - run: uv pip install httpx cryptography redis build twine
+      - run: .venv/bin/python test_opami_guardrail.py
+      - run: .venv/bin/python -m build
+      - run: .venv/bin/python -m twine check --strict dist/*
+
+  litellm:
+    # The jobs for the pinned versions must pass. The job for the newest LiteLLM release is allowed to fail:
+    # a new release that breaks the plugin is a finding to look at, not a failure of this repository.
+    name: LiteLLM ${{ matrix.litellm }}${{ matrix.litellm == 'latest' && ' (allowed to fail)' || '' }}
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.litellm == 'latest' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # the latest patch of the two minor versions before 1.114, the version tested first, and the latest release
+        litellm: ["1.112.9", "1.113.7", "1.114.1", "latest"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.9"
+      - run: uv python install 3.12
+      - run: uv venv --python 3.12
+      - name: Install LiteLLM
+        run: |
+          if [ "${{ matrix.litellm }}" = "latest" ]; then
+            uv pip install "litellm[proxy]<2" httpx cryptography
+          else
+            uv pip install "litellm[proxy]==${{ matrix.litellm }}" httpx cryptography
+          fi
+      - name: Run the compatibility checks
+        # The checks listed in compat/RESULTS.md as known limits fail on purpose: they are findings, not regressions.
+        # This step runs them and compares with that list.
+        run: .venv/bin/python compat/run.py --json compat/result.json --expect-known-limits

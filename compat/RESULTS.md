@@ -1,0 +1,61 @@
+# Compatibility results
+
+Plugin 0.1.0 (`opami_guardrail.py`) against real LiteLLM proxies, run on 2026-12-19 with `compat/run.py`, Python 3.12, macOS arm64.
+The Opami Protect API and the model are local stand-ins (`fake_protect.py`, `fake_model.py`). No real API and no key was used.
+The proxy ran with `OPAMI_ATTACHMENTS=block`. The provider type is `openai/`, so `/v1/responses` goes to the stand-in's `/v1/responses` route.
+
+| Route | Check | 1.112.9 | 1.113.7 | 1.114.1 | 1.114.2 |
+|---|---|---|---|---|---|
+| chat | plain answer restored | PASS | PASS | PASS | PASS |
+| chat | streamed answer restored, no half label | PASS | PASS | PASS | PASS |
+| chat | tool-call arguments restored | PASS | PASS | PASS | PASS |
+| chat | streamed tool-call arguments restored | PASS | PASS | PASS | PASS |
+| chat | second turn with full history sends only the new text | PASS | PASS | PASS | PASS |
+| chat | image refused with OPAMI_ATTACHMENTS=block | PASS | PASS | PASS | PASS |
+| chat | image with no text refused with OPAMI_ATTACHMENTS=block | PASS | PASS | PASS | PASS |
+| chat | two keys with the same session id do not share labels | PASS | PASS | PASS | PASS |
+| chat | streamed response keeps the applied-guardrails header | PASS | PASS | PASS | PASS |
+| responses | plain answer restored | PASS | PASS | PASS | PASS |
+| responses | streamed answer restored, no half label | PASS | PASS | PASS | PASS |
+| responses | tool-call arguments restored | PASS | PASS | PASS | PASS |
+| responses | streamed tool-call arguments restored | PASS | PASS | PASS | PASS |
+| responses | second turn with full history sends only the new text | PASS | PASS | PASS | PASS |
+| responses | image refused with OPAMI_ATTACHMENTS=block | PASS | PASS | PASS | PASS |
+| responses | image with no text refused with OPAMI_ATTACHMENTS=block | PASS | PASS | PASS | PASS |
+| responses | two keys with the same session id do not share labels | PASS | PASS | PASS | PASS |
+| responses | streamed response keeps the applied-guardrails header | PASS | PASS | PASS | PASS |
+| responses | previous_response_id, second turn: masked, restored, only new text sent | PASS | PASS | PASS | PASS |
+| responses | previous_response_id with litellm_session_id: labels stay distinct | PASS | PASS | PASS | PASS |
+| responses | previous_response_id after a streamed first turn: labels stay distinct | PASS | PASS | PASS | PASS |
+| chat | API down: request fails closed | PASS | PASS | PASS | PASS |
+| responses | API down: request fails closed | PASS | PASS | PASS | PASS |
+| | **Passed** | 23/23 | 23/23 | 23/23 | 23/23 |
+
+`route` is `chat` for `/v1/chat/completions` and `responses` for `/v1/responses`. The versions are 1.114.1 (tested first), the latest patch of the two minor versions before it (1.112.9, 1.113.7) and the latest release on PyPI (1.114.2).
+
+## How the plugin uses LiteLLM
+
+The same code runs on all four versions. What it relies on:
+
+- **Streams (chat and Responses).** A guardrail that overrides `async_post_call_streaming_iterator_hook` gets every stream of these routes (`proxy/utils.py`, the `iterator_overrides` loop; the `apply_guardrail` translation of streams is used only for the `/v1/messages` and A2A call types). LiteLLM's own stream handling for guardrails does not restore tool-call arguments, and for Responses it does not restore text. The plugin restores the deltas itself and holds back a label that is split across two deltas.
+- **Requests with no text.** LiteLLM does not call `apply_guardrail` for them, but the unified guardrail calls `async_scan_request_attachments(data, call_type)` on the guardrail for every request before the model (`unified_guardrail.py`, present in all four versions).
+- **Who is calling.** The plugin reads the key of the caller from both `metadata` and `litellm_metadata` (`user_api_key_hash`, `user_api_key_token`, `user_api_key`, `user_api_key_api_key`) and the end user from `user_api_key_end_user_id` and `user_api_key_user_id`. On chat completions LiteLLM writes the hash into `metadata` and only the token into `litellm_metadata`; on the Responses API the hash is in `litellm_metadata`. The harness has two callers without a database, through `general_settings.custom_auth` (`compat_auth.py`, written by `run.py`), and checks that key A and key B with the same session id do not share labels.
+- **The call id.** `litellm_call_id` is the same in the request phase, the answer phase and the stream hook (checked by logging it on 1.112.9, 1.113.7 and 1.114.2; on 1.114.1 the stream and Responses checks pass, which they could not without it). The plugin keeps what a call needs again under that id and the caller, for five minutes, never in the request metadata.
+- **Stream logging.** Overriding the stream hook does not drop the applied-guardrails response header (checked on every version) and the plugin writes the guardrail's own log entry for the stream with `add_standard_logging_guardrail_information_to_request_data` (checked by calling it on 1.112.9 and 1.114.2; the guardrail's log entry in a database was not read).
+- **Responses ids.** `request_data['response'].id` is the response id at answer time. For a streamed answer the id is in the `response.created` event. The id the client holds is an encryption of it, different each time. `litellm.proxy.hooks.responses_id_security.decrypted_response_id` maps every encryption back (present in all four versions). Lifecycle hooks such as `async_pre_call_hook` are not called on a guardrail that implements `apply_guardrail`, so the plugin uses none.
+
+## Limits that remain
+
+- The streamed text of `/v1/messages` goes through `apply_guardrail`, not the streaming hook. Not tested here.
+- Only the `openai/` provider type was tested for `/v1/responses`. A provider that LiteLLM bridges to chat completions may give other response ids.
+- Python: only 3.12 was run against LiteLLM. The unit tests run on 3.10 to 3.13 in CI.
+- Redis was not part of these runs. The Redis store keeps the same records, and the pointer from a response id to its memory is one more small record.
+- After a gateway restart in memory mode, or after the conversation's time limit, a `previous_response_id` finds nothing: labels start again at `[PERSON_1]` and the model may see one label for two people. Use Redis, or send `litellm_session_id`.
+
+## Run it
+
+```shell
+uv venv --python 3.12 compat/.venvs/1.114.1
+uv pip install --python compat/.venvs/1.114.1/bin/python "litellm[proxy]==1.114.1" httpx cryptography
+compat/.venvs/1.114.1/bin/python compat/run.py
+```

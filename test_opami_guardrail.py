@@ -1,0 +1,726 @@
+"""Checks of the plugin. Run: python test_opami_guardrail.py
+The label rules themselves live in the Opami Protect API and are tested there; here the API is a stub."""
+import asyncio
+import json
+import os
+import re
+from types import SimpleNamespace as NS
+
+os.environ.setdefault("OPAMI_API_KEY", "opk_test")
+from opami_guardrail import OpamiProtect, holdback, restore, split_text, values_of
+
+NAMES = {"Marta Kowalczyk": "person.name.full", "Henrik Solberg": "person.name.full", "marta@example.com": "contact.email"}
+WORD = {"person.name.full": "PERSON", "contact.email": "EMAIL"}
+
+
+def plugin():
+    """A plugin whose API is a stub: it masks the names above, keeps the table's labels, and records its calls."""
+    g = OpamiProtect(api_key="opk_test")
+    g.calls = []
+
+    async def detect(text, table):
+        g.calls.append((text, table))
+        entries = list((table or {}).get("entries") or [])
+        for name, ty in NAMES.items():
+            if name in text and not any(e["text"] == name for e in entries):
+                n = 1 + max([int(e["placeholder"].strip("[]").rsplit("_", 1)[1]) for e in entries
+                             if e["placeholder"].startswith("[" + WORD[ty] + "_")] or [0])
+                entries.append({"placeholder": f"[{WORD[ty]}_{n}]", "text": name, "type": ty})
+        masked = text
+        for e in entries:
+            masked = masked.replace(e["text"], e["placeholder"])
+        return {"placeholder_text": masked, "labels": {"language": "en", "entries": entries}}
+
+    g._detect = detect
+    return g
+
+
+def turn(g, messages, answer, session=None):
+    """One call through the plugin: returns (what the model receives, what the application gets back)."""
+    async def go():
+        req = {"messages": messages, "metadata": {"user_api_key_hash": "k1"}}
+        if session:
+            req["litellm_session_id"] = session
+        sent = await g.apply_guardrail({"texts": [m["content"] for m in messages]}, req, "request")
+        got = await g.apply_guardrail({"texts": [answer(sent["texts"])]}, req, "response")
+        return sent["texts"], got["texts"][0]
+    return asyncio.run(go())
+
+
+def test_only_new_text_is_sent_and_the_table_travels_with_it():
+    g = plugin()
+    m1 = [{"role": "user", "content": "Marta Kowalczyk wrote to us."}]
+    sent, back = turn(g, m1, lambda t: "I will answer [PERSON_1] today.")
+    assert sent == ["[PERSON_1] wrote to us."] and back == "I will answer Marta Kowalczyk today."
+    assert [c[0] for c in g.calls] == ["Marta Kowalczyk wrote to us."] and g.calls[0][1] == {}
+    m2 = m1 + [{"role": "assistant", "content": back}, {"role": "user", "content": "Copy Henrik Solberg and Marta Kowalczyk."}]
+    sent, back = turn(g, m2, lambda t: "Done, [PERSON_2] is in copy.")
+    assert sent == ["[PERSON_1] wrote to us.", "I will answer [PERSON_1] today.", "Copy [PERSON_2] and [PERSON_1]."]
+    assert back == "Done, Henrik Solberg is in copy."
+    # the second turn sent one text only (not the history, not the model's answer), with the first turn's table
+    assert [c[0] for c in g.calls[1:]] == ["Copy Henrik Solberg and Marta Kowalczyk."]
+    assert [e["text"] for e in g.calls[1][1]["entries"]] == ["Marta Kowalczyk"]
+
+
+def test_an_answer_without_labels_is_not_sent_when_it_comes_back_as_history():
+    g = plugin()
+    m1 = [{"role": "user", "content": "What should we check first?"}]
+    _, back = turn(g, m1, lambda t: "Check the booking number.")
+    turn(g, m1 + [{"role": "assistant", "content": back}, {"role": "user", "content": "And then?"}], lambda t: "Call the carrier.")
+    assert [c[0] for c in g.calls] == ["What should we check first?", "And then?"]
+
+
+def test_without_a_session_id_the_conversation_is_found_by_its_own_history():
+    g = plugin()
+    a = [{"role": "user", "content": "Marta Kowalczyk wrote to us."}]
+    b = [{"role": "user", "content": "Henrik Solberg called."}]
+    assert turn(g, a, lambda t: "ok")[0] == ["[PERSON_1] wrote to us."]
+    assert turn(g, b, lambda t: "ok")[0] == ["[PERSON_1] called."]          # another conversation: its own table
+    a2 = a + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "Henrik Solberg too."}]
+    assert turn(g, a2, lambda t: "ok")[0][-1] == "[PERSON_2] too."          # the first conversation goes on
+    assert turn(g, b, lambda t: "Tell [PERSON_1].")[1] == "Tell Henrik Solberg."
+    n = len(g.calls)
+    turn(g, a2, lambda t: "ok")                                             # the same call again: nothing new to send
+    assert len(g.calls) == n
+
+
+def test_two_callers_who_start_the_same_way_never_share_what_came_after():
+    g = plugin()
+    hi = [{"role": "user", "content": "Hi"}]
+    _, back = turn(g, hi, lambda t: "Hello.")
+    rest = hi + [{"role": "assistant", "content": back}]
+    turn(g, rest + [{"role": "user", "content": "Marta Kowalczyk wrote to us."}], lambda t: "ok")
+    # a second caller with the same opening: its table starts from the shared opening only
+    sent, got = turn(g, rest + [{"role": "user", "content": "Henrik Solberg called."}], lambda t: "Tell [PERSON_1] and [PERSON_2].")
+    assert sent[-1] == "[PERSON_1] called." and got == "Tell Henrik Solberg and [PERSON_2]."
+    assert all("Marta" not in e["text"] for e in g.calls[-1][1].get("entries", []))
+
+
+def test_only_labels_shown_to_the_model_in_this_call_are_put_back():
+    g = plugin()
+    turn(g, [{"role": "user", "content": "Marta Kowalczyk wrote to us."}], lambda t: "ok", session="s1")
+    # the same session, a call that does not carry that message: the label was not shown, it stays
+    assert turn(g, [{"role": "user", "content": "Any news?"}], lambda t: "Ask [PERSON_1].", session="s1")[1] == "Ask [PERSON_1]."
+    # a label the user typed is not a label the plugin made
+    assert turn(g, [{"role": "user", "content": "Who is [PERSON_1]?"}], lambda t: "[PERSON_1] is unknown.", session="s1")[1] == "[PERSON_1] is unknown."
+
+
+def test_a_session_id_keeps_two_conversations_apart():
+    g = plugin()
+    m = [{"role": "user", "content": "Henrik Solberg called."}]
+    turn(g, [{"role": "user", "content": "Marta Kowalczyk wrote to us."}], lambda t: "ok", session="s1")
+    assert turn(g, m, lambda t: "Tell [PERSON_1].", session="s2") == (["[PERSON_1] called."], "Tell Henrik Solberg.")
+    assert turn(g, m, lambda t: "ok", session="s1")[0] == ["[PERSON_2] called."]
+
+
+def test_an_api_that_returns_no_table_is_refused():
+    g = OpamiProtect(api_key="opk_test")
+
+    class Old:
+        status_code, headers = 200, {}
+
+        def json(self):
+            return {"placeholder_text": "x", "placeholders": []}
+
+    async def post(*a, **k):
+        return Old()
+    g.http.post = post
+    try:
+        asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, {"messages": [], "metadata": {}}, "request"))
+    except Exception as e:
+        assert "label table" in str(e)
+    else:
+        raise AssertionError("not refused")
+
+
+def test_files_and_images_pass_by_default_and_are_refused_when_the_gateway_says_so():
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "Who is in this picture?"},
+                                         {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
+
+    def call(g):
+        return asyncio.run(g.apply_guardrail({"texts": ["Who is in this picture?"]}, {"messages": msgs, "metadata": {}}, "request"))
+    assert call(plugin())["texts"] == ["Who is in this picture?"]
+    g = plugin()
+    g.attachments = "block"
+    try:
+        call(g)
+    except Exception as e:
+        assert "file or an image" in str(e) and not g.calls        # refused before anything is sent
+    else:
+        raise AssertionError("not refused")
+    pdf = [{"role": "user", "content": [{"type": "file", "file": {"file_id": "f_1"}}]}]
+    try:
+        asyncio.run(g.apply_guardrail({"texts": ["x y z"]}, {"messages": pdf, "metadata": {}}, "request"))
+    except Exception as e:
+        assert "file or an image" in str(e)
+    else:
+        raise AssertionError("not refused")
+    # an image alone, with no text, and an image inside a tool result are refused too
+    for bad in ([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}],
+                [{"role": "user", "content": [{"type": "tool_result", "content": [{"type": "image", "source": {"data": "AAAA"}}]}]}]):
+        try:
+            asyncio.run(g.apply_guardrail({"texts": []}, {"messages": bad, "metadata": {}}, "request"))
+        except Exception as e:
+            assert "file or an image" in str(e)
+        else:
+            raise AssertionError("not refused")
+    text_only = [{"role": "user", "content": [{"type": "text", "text": "Marta Kowalczyk wrote to us."}]}]
+    assert asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote to us."]}, {"messages": text_only, "metadata": {}}, "request"))["texts"] == ["[PERSON_1] wrote to us."]
+
+
+def test_restore_uses_the_first_entry_of_a_label_and_leaves_unknown_labels():
+    table = {"entries": [{"placeholder": "[PERSON_1]", "text": "Marta Kowalczyk", "type": "person.name.full"},
+                         {"placeholder": "[PERSON_1]", "text": "Marta", "type": "person.name.first"},
+                         {"placeholder": "[EMAIL_1]", "text": "marta@example.com", "type": "contact.email"}]}
+    assert restore("Reply to [PERSON_1] at [EMAIL_1], copy [PERSON_9] and [person_1].", values_of(table)) == \
+        "Reply to Marta Kowalczyk at marta@example.com, copy [PERSON_9] and Marta Kowalczyk."
+    assert restore("no table", values_of(None)) == "no table"
+
+
+def test_holdback_keeps_a_half_streamed_label_back():
+    assert holdback("I will call [PERS") == 5
+    assert holdback("I will call [PERSON_1") == 9
+    assert holdback("I will call [PERSON_1]") == 0
+    assert holdback("plain text") == 0
+    values = {"[PERSON_1]": "Ana"}
+    sent, answer = "", "Hello [PERSON_1], welcome."
+    for i in range(1, len(answer) + 1):  # one character per chunk: nothing already sent may change
+        r = restore(answer[:i], values)
+        keep = len(r) - (holdback(r) if i < len(answer) else 0)
+        assert r[:keep].startswith(sent)
+        sent = r[:keep]
+    assert sent == "Hello Ana, welcome."
+
+
+def test_long_text_is_split_under_the_limit():
+    parts = split_text("word " * 10_000, limit=18_000)
+    assert "".join(parts) == "word " * 10_000 and all(len(p) <= 18_000 for p in parts) and len(parts) == 3
+    assert not re.search(r"\S$", parts[0])  # cut at a space
+
+
+def test_a_stream_holds_back_a_label_split_across_deltas_and_escapes_values_in_json():
+    from opami_guardrail import _Stream
+    values = {"[PERSON_1]": 'Ana "the boss" Lima'}
+    s = _Stream(values)
+    out = [s.feed(d) for d in ["Hi [PE", "RSON", "_1], bye [", "x"]] + [s.flush()]
+    assert "".join(out) == 'Hi Ana "the boss" Lima, bye [x' and not any("[PE" in o or "RSON" in o for o in out[:3])
+    j = _Stream(values, as_json=True)
+    args = '{"to": "[PERSON_1]"}'
+    assert json.loads("".join(j.feed(args[i:i + 3]) for i in range(0, len(args), 3)) + j.flush()) == {"to": 'Ana "the boss" Lima'}
+
+
+def chunk(content=None, args=None, finish=None, index=0, tindex=0):
+    tc = [NS(index=tindex, function=NS(arguments=args))] if args is not None else None
+    return NS(choices=[NS(index=index, finish_reason=finish, delta=NS(content=content, tool_calls=tc))])
+
+
+def opened(g, text, **extra):
+    """A request that went through the request phase, for the stream tests."""
+    req = {"messages": [{"role": "user", "content": text}], "metadata": {"user_api_key_hash": "k1"}, "stream": True, **extra}
+    asyncio.run(g.apply_guardrail({"texts": [text]}, req, "request"))
+    return req
+
+
+async def run_stream(g, items, request_data):
+    async def source():
+        for i in items:
+            yield i
+    return [i async for i in g.async_post_call_streaming_iterator_hook(None, source(), request_data)]
+
+
+def test_streamed_chat_answers_and_tool_call_arguments_are_restored_without_a_half_label():
+    g = plugin()
+    req = opened(g, "Marta Kowalczyk wrote to us.")
+    answer = "Call [PERSON_1] now."
+    chunks = [chunk(content=answer[i:i + 3]) for i in range(0, len(answer), 3)] + [chunk(finish="stop")]
+    got = asyncio.run(run_stream(g, chunks, req))
+    texts = [c.choices[0].delta.content or "" for c in got]
+    assert "".join(texts) == "Call Marta Kowalczyk now." and not any("[" in t or "PERSON" in t for t in texts)
+    req = opened(g, "Marta Kowalczyk wrote to us.")
+    args = '{"to": "[PERSON_1]", "n": 2}'
+    chunks = [chunk(args=args[i:i + 3]) for i in range(0, len(args), 3)] + [chunk(finish="tool_calls")]
+    got = asyncio.run(run_stream(g, chunks, req))
+    pieces = [c.choices[0].delta.tool_calls[0].function.arguments for c in got if c.choices[0].delta.tool_calls]
+    assert json.loads("".join(pieces)) == {"to": "Marta Kowalczyk", "n": 2} and not any("[" in t and "]" not in t for t in pieces)
+    # the streamed answer comes back as history later: it is remembered, so it is not sent to the API
+    req = opened(g, "Marta Kowalczyk wrote to us.")
+    asyncio.run(run_stream(g, [chunk(content="Call [PERSON_1] now."), chunk(finish="stop")], req))
+    req2 = {"messages": req["messages"] + [{"role": "assistant", "content": "Call Marta Kowalczyk now."}, {"role": "user", "content": "Thanks."}], "metadata": {"user_api_key_hash": "k1"}}
+    n = len(g.calls)
+    asyncio.run(g.apply_guardrail({"texts": [m["content"] for m in req2["messages"]]}, req2, "request"))
+    assert [c[0] for c in g.calls[n:]] == ["Thanks."]
+
+
+def test_streamed_responses_events_are_restored_and_the_response_is_linked():
+    g = plugin()
+    req = opened(g, "Marta Kowalczyk wrote.")
+    answer = "Ask [PERSON_1] today."
+    ev = lambda t, **k: {"type": t, **k}
+    events = [ev("response.created", response={"id": "resp_1", "output": []})]
+    events += [ev("response.output_text.delta", item_id="m", content_index=0, delta=answer[i:i + 3]) for i in range(0, len(answer), 3)]
+    events += [ev("response.output_text.done", item_id="m", content_index=0, text=answer),
+               ev("response.completed", response={"id": "resp_1", "output": [{"type": "message", "content": [{"type": "output_text", "text": answer}]},
+                                                                            {"type": "function_call", "arguments": '{"to": "[PERSON_1]"}'}]})]
+    got = asyncio.run(run_stream(g, events, req))
+    deltas = [e["delta"] for e in got if e["type"] == "response.output_text.delta"]
+    assert "".join(deltas) == "Ask Marta Kowalczyk today." and not any("[" in d for d in deltas)
+    assert got[-2]["text"] == "Ask Marta Kowalczyk today."
+    out = got[-1]["response"]["output"]
+    assert out[0]["content"][0]["text"] == "Ask Marta Kowalczyk today." and json.loads(out[1]["arguments"]) == {"to": "Marta Kowalczyk"}
+    # the id of this response leads to this conversation
+    req2 = {"input": "Henrik Solberg signed.", "previous_response_id": "resp_1", "metadata": {"user_api_key_hash": "k1"}}
+    sent = asyncio.run(g.apply_guardrail({"texts": ["Henrik Solberg signed."]}, req2, "request"))
+    assert sent["texts"] == ["[PERSON_2] signed."]
+
+
+def responses_turn(g, text, answer, prev=None, rid=None, owner="k1"):
+    async def go():
+        req = {"input": text, "metadata": {"user_api_key_hash": owner}}
+        if prev:
+            req["previous_response_id"] = prev
+        sent = await g.apply_guardrail({"texts": [text]}, req, "request")
+        req["response"] = NS(id=rid)
+        got = await g.apply_guardrail({"texts": [answer(sent["texts"])]}, req, "response")
+        return sent["texts"], got["texts"][0]
+    return asyncio.run(go())
+
+
+def test_a_previous_response_id_finds_the_conversation_and_only_its_own_caller_can_use_it():
+    g = plugin()
+    assert responses_turn(g, "Marta Kowalczyk sent it.", lambda t: "ok [PERSON_1]", rid="resp_1") == (["[PERSON_1] sent it."], "ok Marta Kowalczyk")
+    sent, back = responses_turn(g, "Henrik Solberg signed it.", lambda t: "[PERSON_2] and [PERSON_1] agree", prev="resp_1", rid="resp_2")
+    assert sent == ["[PERSON_2] signed it."] and back == "Henrik Solberg and Marta Kowalczyk agree"
+    assert [c[0] for c in g.calls] == ["Marta Kowalczyk sent it.", "Henrik Solberg signed it."]
+    # a third turn continues from the second response
+    assert responses_turn(g, "Marta Kowalczyk again.", lambda t: "[PERSON_1]!", prev="resp_2", rid="resp_3")[0] == ["[PERSON_1] again."]
+    # another key that sends the same id finds nothing, and a lookup creates nothing
+    other = responses_turn(g, "Henrik Solberg signed it.", lambda t: "[PERSON_1]", prev="resp_1", rid="resp_x1", owner="k2")
+    assert other == (["[PERSON_1] signed it."], "Henrik Solberg")
+    # a session id wins over the response id: the memory is the session's, which is empty here
+    req = {"input": "Henrik Solberg signed it.", "previous_response_id": "resp_1", "litellm_session_id": "s9", "metadata": {"user_api_key_hash": "k1"}}
+    assert asyncio.run(g.apply_guardrail({"texts": ["Henrik Solberg signed it."]}, req, "request"))["texts"] == ["[PERSON_1] signed it."]
+    s = plugin()
+    assert asyncio.run(s.store.load("nothing")) is None and "nothing" not in s.store.data
+
+
+def test_an_image_alone_is_refused_by_the_attachment_check_that_litellm_makes_for_every_request():
+    g = plugin()
+    data = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]}
+    asyncio.run(g.async_scan_request_attachments(data=data, call_type="completion"))  # allowed by default
+    g.attachments = "block"
+    try:
+        asyncio.run(g.async_scan_request_attachments(data=data, call_type="completion"))
+    except Exception as e:
+        assert "file or an image" in str(e)
+    else:
+        raise AssertionError("not refused")
+    asyncio.run(g.async_scan_request_attachments(data={"messages": [{"role": "user", "content": "hi"}]}, call_type="completion"))
+
+
+# ---- isolation
+
+def call(g, texts, answer, meta=None, litellm_meta=None, session=None, end_user=None, **extra):
+    """A request and its answer through the plugin, with the metadata LiteLLM would have written."""
+    async def go():
+        req = {"messages": [{"role": "user", "content": t} for t in texts], **extra}
+        if meta is not None:
+            req["metadata"] = dict(meta)
+        if litellm_meta is not None:
+            req["litellm_metadata"] = dict(litellm_meta)
+        if session:
+            req["litellm_session_id"] = session
+        sent = await g.apply_guardrail({"texts": texts}, req, "request")
+        got = await g.apply_guardrail({"texts": [answer(sent["texts"])]}, req, "response")
+        return sent["texts"], got["texts"][0]
+    return asyncio.run(go())
+
+
+def test_two_keys_with_the_same_session_id_never_share_labels_on_either_metadata_shape():
+    g = plugin()
+    shapes = [lambda k: {"meta": {"user_api_key_hash": k}},                       # chat completions
+              lambda k: {"litellm_meta": {"user_api_key_hash": k}},               # other routes
+              lambda k: {"meta": {}, "litellm_meta": {"user_api_key_token": k}}]  # the token only
+    for i, shape in enumerate(shapes):
+        s = f"same{i}"
+        assert call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", session=s, **shape("A"))[0] == ["[PERSON_1] wrote."]
+        sent, back = call(g, ["Henrik Solberg called."], lambda t: "Tell [PERSON_1].", session=s, **shape("B"))
+        assert sent == ["[PERSON_1] called."] and back == "Tell Henrik Solberg."   # B starts with an empty table
+        assert call(g, ["Any news?"], lambda t: "Ask [PERSON_1].", session=s, **shape("B"))[1] == "Ask [PERSON_1]."  # A's name is not B's
+    # a value forged in the other metadata dict gives an identity of its own, not A's
+    forged = call(g, ["Henrik Solberg called."], lambda t: "x", session="same0", meta={"user_api_key_hash": "B"}, litellm_meta={"user_api_key_hash": "A"})
+    assert forged[0] == ["[PERSON_1] called."]
+
+
+def test_the_same_key_with_two_end_users_and_the_same_session_id_is_kept_apart_when_the_end_user_is_named():
+    g = plugin()
+    meta = lambda u: {"user_api_key_hash": "A", "user_api_key_end_user_id": u}
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", session="s", meta=meta("u1"))
+    assert call(g, ["Henrik Solberg called."], lambda t: "x", session="s", meta=meta("u2"))[0] == ["[PERSON_1] called."]
+    # without an end user id they share the session: that is the limit the README states
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", session="t", meta={"user_api_key_hash": "A"})
+    assert call(g, ["Henrik Solberg called."], lambda t: "x", session="t", meta={"user_api_key_hash": "A"})[0] == ["[PERSON_2] called."]
+
+
+def test_a_request_with_no_key_shares_nothing_but_its_exact_history_and_a_warning_is_logged_once():
+    import logging
+    records = []
+
+    class H(logging.Handler):
+        def emit(self, r):
+            records.append(r.getMessage())
+    logging.getLogger("opami_guardrail").addHandler(H())
+    g = plugin()
+    one = call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={}, session="s")
+    two = call(g, ["Henrik Solberg called."], lambda t: "Tell [PERSON_1].", meta={}, session="s")
+    assert one[0] == ["[PERSON_1] wrote."] and two == (["[PERSON_1] called."], "Tell Henrik Solberg.")  # the session id is not honoured
+    assert len([r for r in records if "no LiteLLM key" in r]) == 1 and not any("Marta" in r or "Henrik" in r for r in records)
+    # another process gets another anonymous identity
+    h = plugin()
+    assert call(h, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={})[0] == ["[PERSON_1] wrote."] and h.anon != g.anon
+
+
+def test_fields_the_client_writes_in_the_metadata_are_never_trusted():
+    g = plugin()
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "A"}, session="s")
+    victim = g._key("s", "user_api_key_hash=A", "", "s")
+
+    async def go():
+        req = {"messages": [{"role": "user", "content": "Any news?"}], "metadata": {"user_api_key_hash": "B", "opami_conv": victim,
+                                                                                   "opami_shown": ["[PERSON_1]"]}}
+        sent = await g.apply_guardrail({"texts": ["Any news?"]}, req, "request")
+        return (await g.apply_guardrail({"texts": ["Ask [PERSON_1]."]}, req, "response"))["texts"][0]
+    assert asyncio.run(go()) == "Ask [PERSON_1]."
+
+
+def test_a_pointer_that_leads_to_another_callers_memory_is_not_followed():
+    g = plugin()
+    responses_turn(g, "Marta Kowalczyk sent it.", lambda t: "ok", rid="resp_1", owner="A")
+    # a forged pointer of B to A's memory, as an attacker who could write the store would make it
+    victim = next(iter(g.store.data))
+    ident_b = g._identity({"metadata": {"user_api_key_hash": "B"}})
+    forged = g._response_key(ident_b, "resp_9")
+    asyncio.run(g.store.save(forged, {"ptr": victim, "o": g._tag(ident_b)}))
+    assert responses_turn(g, "Henrik Solberg signed it.", lambda t: "x", prev="resp_9", rid="resp_10", owner="B")[0] == ["[PERSON_1] signed it."]
+
+
+# ---- fail closed
+
+def test_tool_call_arguments_are_masked_whatever_their_shape():
+    g = plugin()
+    tc = lambda a: {"function": {"name": "f", "arguments": a}}
+    inputs = {"texts": ["hi"], "tool_calls": [tc('{"to": "Marta Kowalczyk"'), tc(json.dumps({"Marta Kowalczyk": ["Henrik Solberg", 3]})), tc("Marta Kowalczyk, not JSON")]}
+    req = {"messages": [], "metadata": {"user_api_key_hash": "k"}}
+    out = asyncio.run(g.apply_guardrail(inputs, req, "request"))
+    args = [t["function"]["arguments"] for t in out["tool_calls"]]
+    assert "Marta" not in "".join(args) and "Henrik" not in "".join(args)
+    assert json.loads(args[1]) == {"[PERSON_1]": ["[PERSON_2]", 3]}
+    # the answer's arguments come back with the keys and the values restored
+    back = {"texts": ["x"], "tool_calls": [tc(json.dumps({"[PERSON_1]": ["[PERSON_2]", 3]})), tc("see [PERSON_1]")]}
+    got = asyncio.run(g.apply_guardrail(back, req, "response"))
+    assert json.loads(got["tool_calls"][0]["function"]["arguments"]) == {"Marta Kowalczyk": ["Henrik Solberg", 3]}
+    assert got["tool_calls"][1]["function"]["arguments"] == "see Marta Kowalczyk"
+
+
+def test_strings_of_two_characters_or_less_are_not_sent_to_the_api():
+    g = plugin()
+    tc = {"function": {"name": "f", "arguments": json.dumps({"to": "Jo"})}}
+    out = asyncio.run(g.apply_guardrail({"texts": ["hi"], "tool_calls": [tc]}, {"messages": [], "metadata": {}}, "request"))
+    assert json.loads(out["tool_calls"][0]["function"]["arguments"]) == {"to": "Jo"} and "Jo" not in [c[0] for c in g.calls]
+
+
+class Reply:
+    def __init__(self, status=200, headers=None, body=None):
+        self.status_code, self.headers, self.body = status, headers or {"content-type": "application/json"}, body
+
+    def json(self):
+        if self.body is None:
+            raise ValueError("no json")
+        return self.body
+
+
+GOOD = {"placeholder_text": "[PERSON_1] wrote.", "labels": {"entries": []}}
+
+
+def with_replies(replies, **opts):
+    """A plugin whose HTTP client answers with `replies` in turn, and the seconds it was asked to sleep."""
+    g = OpamiProtect(api_key="opk_test", **opts)
+    g.sent, waits = [], []
+    queue = list(replies)
+
+    async def post(url, json=None, headers=None, timeout=None):
+        g.sent.append(json)
+        r = queue.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    g.http.post = post
+    real = asyncio.sleep
+
+    async def sleep(t, *a):
+        waits.append(t)
+        await real(0)
+    return g, waits, sleep
+
+
+def detect_once(g, sleep):
+    import opami_guardrail as og
+    real, og.asyncio.sleep = asyncio.sleep, sleep
+    try:
+        return asyncio.run(g._detect("Marta Kowalczyk wrote.", {}))
+    except Exception as e:
+        return e
+    finally:
+        og.asyncio.sleep = real
+
+
+def test_the_retry_paths_of_the_api_calls():
+    import httpx
+    from email.utils import format_datetime
+    from datetime import datetime, timedelta, timezone
+    # 429 with seconds, then 5xx, then success
+    g, waits, sleep = with_replies([Reply(429, {"retry-after": "2"}), Reply(503), Reply(200, body=GOOD)])
+    assert detect_once(g, sleep) == GOOD and [round(w, 2) for w in waits] == [2.0, 0.6]
+    # 429 with an HTTP date, a wait longer than the cap is cut, a date in the past waits not at all
+    later = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=3600), usegmt=True)
+    past = format_datetime(datetime.now(timezone.utc) - timedelta(seconds=60), usegmt=True)
+    g, waits, sleep = with_replies([Reply(429, {"retry-after": later}), Reply(429, {"retry-after": past}), Reply(429, {"retry-after": "garbage"}), Reply(200, body=GOOD)])
+    assert detect_once(g, sleep) == GOOD and [round(w, 2) for w in waits] == [5, 0, 0.9]
+    # always busy: refused with a clean message, no data in it
+    g, waits, sleep = with_replies([Reply(429, {"retry-after": "1"})] * 8)
+    e = detect_once(g, sleep)
+    assert "busy" in str(e) and "Marta" not in str(e) and len(g.sent) == 8
+    # a timeout twice is retried, a third time refuses
+    g, waits, sleep = with_replies([httpx.ReadTimeout("t")] * 3)
+    e = detect_once(g, sleep)
+    assert "could not be reached" in str(e) and "Marta" not in str(e) and len(g.sent) == 3
+    g, waits, sleep = with_replies([httpx.ReadTimeout("t"), Reply(200, body=GOOD)])
+    assert detect_once(g, sleep) == GOOD
+    # an answer of 4xx is not retried and names its code only
+    g, waits, sleep = with_replies([Reply(401, body={"error": {"code": "unauthorized"}})])
+    assert "401 unauthorized" in str(detect_once(g, sleep)) and len(g.sent) == 1
+    # an answer that is not JSON at all is refused, not crashed on
+    g, waits, sleep = with_replies([Reply(200, body=None)])
+    assert "label table" in str(detect_once(g, sleep))
+
+
+def test_the_calls_of_one_request_share_one_deadline():
+    g, waits, sleep = with_replies([Reply(503)] * 8, deadline_seconds=0.001)
+    import time
+    time.sleep(0.01)
+    import opami_guardrail as og
+    token = og._deadline.set(time.monotonic() - 1)
+    try:
+        e = detect_once(g, sleep)
+    finally:
+        og._deadline.reset(token)
+    assert "time allowed" in str(e) and g.sent == []
+
+
+def test_exclude_is_sent_to_the_api_and_the_model_name_too():
+    g, waits, sleep = with_replies([Reply(200, body=GOOD)], exclude="health, finance")
+    detect_once(g, sleep)
+    assert g.sent[0]["exclude"] == ["health", "finance"] and g.sent[0]["model"] == "protect-v1" and g.sent[0]["output"] == "placeholders"
+
+
+def test_wait_reads_both_forms_of_retry_after():
+    g = plugin()
+    assert g._wait(Reply(429, {"retry-after": "nan"}), 1) == 0.6 and g._wait(Reply(429, {}), 0) == 0.3
+    assert g._wait(Reply(429, {"retry-after": "-5"}), 0) == 0 and g._wait(Reply(429, {"retry-after": "inf"}), 0) == 5
+
+
+# ---- streams
+
+def test_a_chat_stream_that_ends_without_a_finish_chunk_or_with_an_error_releases_what_it_held():
+    g = plugin()
+    got = asyncio.run(run_stream(g, [chunk(content="Call [PERSON_1] and see [1")], opened(g, "Marta Kowalczyk wrote to us.")))
+    assert "".join(c.choices[0].delta.content or "" for c in got) == "Call Marta Kowalczyk and see [1"
+
+    async def broken():
+        yield chunk(content="Hi [PERSON_1] and [PE")
+        raise RuntimeError("upstream broke")
+
+    req = opened(g, "Marta Kowalczyk wrote to us.")
+
+    async def collect():
+        out = []
+        try:
+            async for c in g.async_post_call_streaming_iterator_hook(None, broken(), req):
+                out.append(c)
+        except RuntimeError:
+            out.append("error")
+        return out
+    out = asyncio.run(collect())
+    assert out[-1] == "error" and "".join(c.choices[0].delta.content or "" for c in out[:-1]) == "Hi Marta Kowalczyk and [PE"
+
+
+def test_two_choices_and_interleaved_tool_calls_keep_their_own_holdback():
+    g = plugin()
+    req = opened(g, "Marta Kowalczyk wrote to us.")
+    got = asyncio.run(run_stream(g, [chunk(content="A [PERS", index=0), chunk(content="B [PERSON_1] ok", index=1), chunk(content="ON_1]!", index=0),
+                                       chunk(finish="stop", index=0), chunk(finish="stop", index=1)], req))
+    by = {0: "", 1: ""}
+    for c in got:
+        for ch in c.choices:
+            by[ch.index] += ch.delta.content or ""
+    assert by == {0: "A Marta Kowalczyk!", 1: "B Marta Kowalczyk ok"}
+    req = opened(g, "Marta Kowalczyk wrote to us.")
+    parts = [chunk(args='{"to": "[PER', tindex=0), chunk(args='{"cc": "[PER', tindex=1), chunk(args='SON_1]"}', tindex=0), chunk(args='SON_1]"}', tindex=1), chunk(finish="tool_calls")]
+    got = asyncio.run(run_stream(g, parts, req))
+    args = {0: "", 1: ""}
+    for c in got:
+        for tc in c.choices[0].delta.tool_calls or []:
+            args[tc.index] += tc.function.arguments or ""
+    assert json.loads(args[0]) == {"to": "Marta Kowalczyk"} and json.loads(args[1]) == {"cc": "Marta Kowalczyk"}
+
+
+def test_responses_events_an_unknown_event_an_interleaved_event_and_reasoning_summaries():
+    g = plugin()
+    req = opened(g, "Marta Kowalczyk wrote.")
+    ev = lambda t, **k: {"type": t, **k}
+    events = [ev("response.created", response={"id": "resp_7", "output": []}),
+              ev("response.brand_new_event", whatever=1, item={"id": "x"}),                       # unknown: passed as it is
+              ev("response.output_text.delta", item_id="m", content_index=0, delta="Ask [PE"),
+              ev("response.reasoning_summary_text.delta", item_id="r", summary_index=0, delta="Thinking of [PERS"),
+              ev("response.output_text.delta", item_id="m", content_index=0, delta="RSON_1] now."),   # the other item's event came between
+              ev("response.reasoning_summary_text.delta", item_id="r", summary_index=0, delta="ON_1]."),
+              ev("response.reasoning_summary_text.done", item_id="r", summary_index=0, text="Thinking of [PERSON_1]."),
+              ev("response.output_text.done", item_id="m", content_index=0, text="Ask [PERSON_1] now."),
+              ev("response.output_item.done", item={"id": "r", "type": "reasoning", "summary": [{"text": "Thinking of [PERSON_1]."}]}),
+              ev("response.completed", response={"id": "resp_7", "output": []})]
+    got = asyncio.run(run_stream(g, events, req))
+    assert got[1] == {"type": "response.brand_new_event", "whatever": 1, "item": {"id": "x"}}
+    text = "".join(e["delta"] for e in got if e["type"] == "response.output_text.delta")
+    summary = "".join(e["delta"] for e in got if e["type"] == "response.reasoning_summary_text.delta")
+    assert text == "Ask Marta Kowalczyk now." and summary == "Thinking of Marta Kowalczyk."
+    assert not any("[" in e.get("delta", "") for e in got)
+    done = {e["type"]: e for e in got}
+    assert done["response.reasoning_summary_text.done"]["text"] == "Thinking of Marta Kowalczyk."
+    assert done["response.output_item.done"]["item"]["summary"][0]["text"] == "Thinking of Marta Kowalczyk."
+    # a held end is released by the item's own done event, before it
+    events = [ev("response.output_text.delta", item_id="m", content_index=0, delta="Last [PE"), ev("response.output_text.done", item_id="m", content_index=0, text="Last [PE")]
+    got = asyncio.run(run_stream(g, events, opened(g, "Marta Kowalczyk wrote.")))
+    assert [e.get("delta") for e in got[:-1]] == ["Last ", "[PE"] and got[-1]["type"] == "response.output_text.done"
+
+
+# ---- memory
+
+def test_expired_entries_are_dropped_when_the_store_is_used_and_locks_that_are_held_stay():
+    from opami_guardrail import MemoryStore
+
+    async def go():
+        s = MemoryStore(ttl=0.05, max_conversations=3, max_pointers=2)
+        for k in "abc":
+            await s.save(k, {"table": {}, "msgs": {}})
+        await s.save("p1", {"ptr": "a"}); await s.save("p2", {"ptr": "a"}); await s.save("p3", {"ptr": "a"})
+        assert sorted(s.data) == ["a", "b", "c"] and sorted(s.ptrs) == ["p2", "p3"]          # separate caps
+        await s.save("d", {"table": {}, "msgs": {}})
+        assert sorted(s.data) == ["b", "c", "d"]                                              # the oldest is evicted
+        async with s.lock("b"):
+            await asyncio.sleep(0.1)
+            assert await s.load("zzz") is None                                                # any use sweeps
+            assert not s.data and not s.ptrs and "b" in s.locks                              # expired values are gone, the held lock stays
+        assert await s.load("b") is None and "zzz" not in s.data
+    asyncio.run(go())
+
+
+def test_a_conversation_without_a_session_id_is_stored_once_and_a_fork_never_shares_later_labels():
+    g = plugin()
+    meta = {"user_api_key_hash": "k"}
+    hist = []
+    for i in range(12):
+        hist.append("Marta Kowalczyk message %d" % i)
+        call(g, list(hist), lambda t: "ok answer", meta=meta)
+        hist.append("ok answer")
+    assert len(g.store.data) == 1 and len(g.store.ptrs) == 12
+    one = g.store.data[next(iter(g.store.data))][1]
+    assert len(json.dumps(one)) < 4000
+    # a fork: the same first two messages, a different continuation, then the first branch goes on
+    base = ["Marta Kowalczyk wrote.", "ok", "Henrik Solberg joined."]
+    g = plugin()
+    call(g, base[:1], lambda t: "ok", meta=meta)
+    call(g, base, lambda t: "ok", meta=meta)                                  # branch A knows Henrik Solberg
+    sent, _ = call(g, base[:2] + ["Henrik Solberg left."], lambda t: "ok", meta=meta)   # not a continuation of A: a fork from the first turn
+    assert sent[-1] == "[PERSON_2] left."                                       # branch B names him afresh, A's later labels are not shared
+    assert len(g.store.data) == 2
+    # branch A is unchanged
+    sent, _ = call(g, base + ["ok", "Marta Kowalczyk again."], lambda t: "ok", meta=meta)
+    assert sent[-1] == "[PERSON_1] again." and sent[2] == "[PERSON_2] joined."
+
+
+class FakeRedis:
+    """The few commands the Redis store uses."""
+
+    def __init__(self):
+        self.kv, self.ttls, self.lock_ok, self.release_fails = {}, {}, True, False
+
+    async def getex(self, key, ex=None):
+        if key in self.kv:
+            self.ttls[key] = ex
+        return self.kv.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.kv[key], self.ttls[key] = value, ex
+
+    def lock(self, name, timeout=None, blocking_timeout=None):
+        outer = self
+        outer.lock_args = (name, timeout, blocking_timeout)
+
+        class L:
+            async def acquire(self):
+                return outer.lock_ok
+
+            async def release(self):
+                if outer.release_fails:
+                    raise RuntimeError("lock not owned")
+        return L()
+
+
+def test_the_redis_store_encrypts_sets_a_ttl_and_handles_its_lock():
+    from opami_guardrail import LockTimeout, RedisStore
+    r = FakeRedis()
+    store = RedisStore(None, 600, b"opk_test", lock_timeout=130, client=r)
+
+    async def go():
+        await store.save("c1", {"table": {"entries": [{"placeholder": "[PERSON_1]", "text": "Marta Kowalczyk"}]}, "msgs": {}})
+        assert await store.load("c1") == {"table": {"entries": [{"placeholder": "[PERSON_1]", "text": "Marta Kowalczyk"}]}, "msgs": {}}
+        assert await store.load("nothing") is None and list(r.kv) == ["opami:c1:s"] and r.ttls["opami:c1:s"] == 600
+        assert b"Marta" not in r.kv["opami:c1:s"] and b"PERSON" not in r.kv["opami:c1:s"]
+        async with store.lock("c1"):
+            pass
+        assert r.lock_args == ("opami:c1:lock", 130, 130)
+        r.release_fails = True
+        async with store.lock("c1"):   # a lock lost before release does not hide the work, and not a real error either
+            pass
+        try:
+            async with store.lock("c1"):
+                raise KeyError("real")
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("the real error was hidden")
+        r.lock_ok = False
+        try:
+            async with store.lock("c1"):
+                pass
+        except LockTimeout:
+            pass
+        else:
+            raise AssertionError("no timeout")
+    asyncio.run(go())
+    # a plugin on this store refuses a busy conversation instead of waiting for ever
+    g = plugin()
+    g.store = store
+    try:
+        call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k"})
+    except Exception as e:
+        assert "busy" in str(e)
+    else:
+        raise AssertionError("not refused")
+    assert plugin().deadline == 100 and RedisStore(None, 1, b"k", client=r).lock_timeout > plugin().deadline
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

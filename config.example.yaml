@@ -1,0 +1,13 @@
+model_list:
+  - model_name: gpt-4o
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: os.environ/OPENAI_API_KEY
+
+guardrails:
+  - guardrail_name: "opami-protect"
+    litellm_params:
+      guardrail: opami_guardrail.OpamiProtect
+      mode: [pre_call, post_call]
+      api_key: os.environ/OPAMI_API_KEY
+      default_on: true

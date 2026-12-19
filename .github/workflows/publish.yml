@@ -1,0 +1,53 @@
+name: Publish to PyPI
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+permissions:
+  contents: read
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'opamiai/opami-protect-litellm' && vars.PYPI_PUBLISH_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.9"
+          enable-cache: false
+      - run: uv python install 3.13
+      - run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main # tag must point at a commit on main
+      - run: uv venv --python 3.13
+      - run: uv pip install httpx cryptography redis build twine
+      - name: The tag must match the version in the module
+        run: |
+          v=$(.venv/bin/python -c "import opami_guardrail; print(opami_guardrail.__version__)")
+          test "v$v" = "$GITHUB_REF_NAME"
+      - run: .venv/bin/python test_opami_guardrail.py
+      - run: .venv/bin/python -m build
+      - run: .venv/bin/python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: github.repository == 'opamiai/opami-protect-litellm' && vars.PYPI_PUBLISH_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/opami-protect-litellm/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1 (v1.14.3) at build time
