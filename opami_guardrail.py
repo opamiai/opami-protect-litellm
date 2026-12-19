@@ -24,10 +24,13 @@ Config (litellm config.yaml):
 Environment: OPAMI_API_KEY, OPAMI_BASE_URL, OPAMI_MODEL, OPAMI_EXCLUDE (comma separated),
 OPAMI_REDIS_URL, OPAMI_CONVERSATION_TTL (seconds, default 3600), OPAMI_CONCURRENCY (default 4),
 OPAMI_DEADLINE (seconds all the API calls of one request may take together, default 100),
+OPAMI_MODE (protect, the default, or monitor: detect and count, send the original text on),
+OPAMI_MONITOR_ON_ERROR (allow, the default, or block: what monitor mode does when Opami Protect fails),
 OPAMI_ATTACHMENTS (allow or block: what to do with files and images, which cannot be masked).
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
+import argparse
 import asyncio
 import contextvars
 import copy
@@ -37,10 +40,11 @@ import json
 import logging
 import os
 import re
+import sys
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -150,6 +154,30 @@ class _Stream:
         return out
 
 
+# ---------------- counters ----------------
+
+STATS_DAYS = 100  # how long the daily counters are kept
+ROW_SEP = "\x1f"
+
+
+def new_tally():
+    """What one call adds to the counters. Numbers only: never a value, never a piece of text."""
+    return {"requests": 0, "flagged": 0, "detections": 0, "chars": 0, "private_chars": 0, "refused": 0, "errors": 0, "types": {}}
+
+
+def merge_rows(rows, inc):
+    """Adds the counters in `inc` ({row: tally}) to `rows`."""
+    for row, t in inc.items():
+        mine = rows.setdefault(row, new_tally())
+        for k, v in t.items():
+            if k == "types":
+                for ty, n in v.items():
+                    mine["types"][ty] = mine["types"].get(ty, 0) + n
+            else:
+                mine[k] = mine.get(k, 0) + v
+    return rows
+
+
 # ---------------- stores ----------------
 
 class LockTimeout(Exception):
@@ -165,6 +193,7 @@ class MemoryStore:
         self.ttl, self.max, self.max_pointers = ttl, max_conversations, max_pointers
         self.data = OrderedDict()  # conv -> [last used, state]
         self.ptrs = OrderedDict()
+        self.stats = {}  # UTC day -> {row: counters}; the counters of the last STATS_DAYS days
         self.locks = {}
 
     def _drop(self, key):
@@ -196,6 +225,14 @@ class MemoryStore:
                 table.move_to_end(conv)
                 return e[1]
         return None
+
+    async def stats_add(self, day, inc):
+        merge_rows(self.stats.setdefault(day, {}), inc)
+        for old in sorted(self.stats)[:-STATS_DAYS]:
+            del self.stats[old]
+
+    async def stats_read(self, days):
+        return {d: self.stats[d] for d in days if d in self.stats}
 
     async def save(self, conv, state):
         self._sweep()
@@ -256,6 +293,20 @@ class RedisStore:
     async def save(self, conv, state):
         await self.r.set(f"opami:{conv}:s", self.f.encrypt(json.dumps(state).encode()), ex=self.ttl)
 
+    async def stats_add(self, day, inc):
+        async with self.lock(f"stats:{day}"):
+            raw = await self.r.get(f"opami:stats:{day}")
+            rows = merge_rows(json.loads(self.f.decrypt(raw)) if raw else {}, inc)
+            await self.r.set(f"opami:stats:{day}", self.f.encrypt(json.dumps(rows).encode()), ex=(STATS_DAYS + 1) * 86400)
+
+    async def stats_read(self, days):
+        out = {}
+        for d in days:
+            raw = await self.r.get(f"opami:stats:{d}")
+            if raw:
+                out[d] = json.loads(self.f.decrypt(raw))
+        return out
+
 
 # ---------------- the LiteLLM guardrail ----------------
 
@@ -274,6 +325,7 @@ except ImportError:  # the label logic above can be used and tested without Lite
 # its own, never one it shares with somebody else.
 OWNER_FIELDS = ("user_api_key_hash", "user_api_key_token", "user_api_key", "user_api_key_api_key")
 END_USER_FIELDS = ("user_api_key_end_user_id", "user_api_key_user_id")
+ALIAS_FIELDS = ("user_api_key_alias",)
 SESSION_FIELDS = ("litellm_session_id", "session_id", "opami_conversation_id")
 # streamed strings of the Responses API: event name -> the field that holds the whole string in its done event
 STREAMED = {"output_text": "text", "function_call_arguments": "arguments", "reasoning_summary_text": "text",
@@ -283,6 +335,7 @@ ENDS = ("response.completed", "response.incomplete", "response.failed")
 CALL_TTL, MAX_CALLS = 300, 10_000
 
 _deadline = contextvars.ContextVar("opami_deadline", default=None)
+_tally = contextvars.ContextVar("opami_tally", default=None)  # what the call being handled adds to the counters
 
 
 class _Ident:
@@ -321,27 +374,61 @@ class OpamiProtect(CustomGuardrail):
         self.attachments = (kwargs.pop("attachments", None) or env("OPAMI_ATTACHMENTS") or "allow").lower()
         if self.attachments not in ("allow", "block"):
             raise ValueError("Opami Protect: OPAMI_ATTACHMENTS must be allow or block")
+        # "protect" masks; "monitor" detects and counts, and sends the original text on
+        self.mode = (kwargs.pop("mode_of_work", None) or env("OPAMI_MODE") or "protect").lower()
+        if self.mode not in ("protect", "monitor"):
+            raise ValueError("Opami Protect: OPAMI_MODE must be protect or monitor")
+        self.monitor = self.mode == "monitor"
+        # what monitor mode does when Opami Protect fails: monitoring must not take a gateway down, so it lets the request through
+        self.on_error = (kwargs.pop("monitor_on_error", None) or env("OPAMI_MONITOR_ON_ERROR") or "allow").lower()
+        if self.on_error not in ("allow", "block"):
+            raise ValueError("Opami Protect: OPAMI_MONITOR_ON_ERROR must be allow or block")
         self.pending = OrderedDict()  # (LiteLLM call id, caller) -> what this call needs again when its answer comes
         self.anon = os.urandom(16).hex()  # keeps callers with no key apart from every other process's
         self.warned = False
+        mod = sys.modules.get("litellm.proxy.utils")
+        if mod is not None and not hasattr(getattr(mod, "ProxyLogging", None), "post_mcp_call_hook"):
+            log.warning("Opami Protect: this LiteLLM does not run guardrails on MCP traffic: MCP tool calls are not covered")
         if GuardrailEventHooks is not None:
-            kwargs.setdefault("supported_event_hooks", [GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call])
+            kwargs.setdefault("supported_event_hooks", [getattr(GuardrailEventHooks, n) for n in
+                                                        ("pre_call", "post_call", "pre_mcp_call", "post_mcp_call")])
         super().__init__(**kwargs)
 
     # -- helpers
 
     def _refuse(self, reason):
         msg = f"Opami Protect: {reason}; the request was not sent"
-        if GuardrailRaisedException is None:
-            return RuntimeError(msg)
-        return GuardrailRaisedException(guardrail_name=getattr(self, "guardrail_name", "opami-protect"), message=msg)
+        exc = (RuntimeError(msg) if GuardrailRaisedException is None else
+               GuardrailRaisedException(guardrail_name=getattr(self, "guardrail_name", "opami-protect"), message=msg))
+        exc.opami_refusal = True  # the plugin's own decision, not a bug: it is counted, and monitor mode may let it through
+        return exc
 
     def _key(self, *parts):
         return hmac.new(self.secret, "\x1f".join(parts).encode(), hashlib.sha256).hexdigest()[:40]
 
-    def _identity(self, request_data):
-        dicts = [d for d in (request_data.get("metadata"), request_data.get("litellm_metadata")) if isinstance(d, dict)]
-        pick = lambda names: "\x1e".join(sorted({f"{n}={d[n]}" for d in dicts for n in names if d.get(n)}))
+    def _scopes(self, request_data, logging_obj=None, mcp=False):
+        """The dicts LiteLLM writes the caller and the session into. For an MCP call these are also the
+        details of the call's own log object, where the session of the request that made the call is."""
+        bases = [request_data]
+        details = getattr(logging_obj, "model_call_details", None)
+        if mcp and isinstance(details, dict):
+            bases.append(details)
+        out = []
+        for base in bases:
+            out.append(base)
+            for name in ("metadata", "litellm_metadata", "litellm_params"):
+                d = base.get(name)
+                if isinstance(d, dict):
+                    out.append(d)
+                    if isinstance(d.get("metadata"), dict):
+                        out.append(d["metadata"])
+        return out
+
+    def _identity(self, request_data, logging_obj=None, mcp=False):
+        # Only the values count, not the names of the fields: the key of one caller is the same value on
+        # chat, on the Responses API and on an MCP call, whatever field it sits in.
+        scopes = self._scopes(request_data, logging_obj, mcp)
+        pick = lambda names: "\x1e".join(sorted({str(d[n]) for d in scopes for n in names if d.get(n)}))
         owner, who = pick(OWNER_FIELDS), pick(END_USER_FIELDS)
         if not owner:
             if not self.warned:
@@ -351,9 +438,9 @@ class OpamiProtect(CustomGuardrail):
             owner = "anon:" + self.anon
         return _Ident(owner, who, not owner.startswith("anon:"))
 
-    def _session(self, request_data):
-        dicts = [request_data] + [d for d in (request_data.get("metadata"), request_data.get("litellm_metadata")) if isinstance(d, dict)]
-        return next((str(d[n]) for n in SESSION_FIELDS for d in dicts if d.get(n)), None)
+    def _session(self, request_data, logging_obj=None, mcp=False):
+        scopes = self._scopes(request_data, logging_obj, mcp)
+        return next((str(d[n]) for n in SESSION_FIELDS for d in scopes if d.get(n)), None)
 
     def _tag(self, ident):
         return self._key("i", ident.owner, ident.who)
@@ -494,6 +581,7 @@ class OpamiProtect(CustomGuardrail):
                         data = None
                     if not isinstance(data, dict) or not isinstance(data.get("labels"), dict) or not isinstance(data.get("placeholder_text"), str):
                         raise self._refuse("the API did not return a label table")
+                    self._count(text, data)
                     return data
                 if r.status_code == 429 or r.status_code >= 500:
                     await asyncio.sleep(min(self._wait(r, attempt), left()))
@@ -506,6 +594,22 @@ class OpamiProtect(CustomGuardrail):
         finally:
             self.in_flight.release()
         raise self._refuse("the API is busy")
+
+    @staticmethod
+    def _count(text, data):
+        """Adds what the API found in `text` to the counters of the call: numbers per type, never a value."""
+        tally = _tally.get()
+        if tally is None:
+            return
+        entries = data["labels"].get("entries") or []
+        types = {e.get("placeholder"): e.get("type") or "unknown" for e in entries}
+        sizes = {e.get("placeholder"): len(e.get("text") or "") for e in entries}
+        for label, n in (Counter(LABEL_RX.findall(data["placeholder_text"])) - Counter(LABEL_RX.findall(text))).items():
+            kind = types.get(label, "unknown")
+            tally["types"][kind] = tally["types"].get(kind, 0) + n
+            tally["detections"] += n
+            tally["private_chars"] += n * sizes.get(label, 0)
+        tally["chars"] += int((data.get("usage") or {}).get("characters") or len(text))
 
     async def _mask(self, texts, memory, shown):
         """Masked versions of `texts`: from the memory when known, from the API when new.
@@ -527,6 +631,8 @@ class OpamiProtect(CustomGuardrail):
                 memory["msgs"][fp] = "".join(pieces)
             masked = memory["msgs"][fp]
             shown.update(set(LABEL_RX.findall(masked)) - set(LABEL_RX.findall(t)))
+            if fp in memory.get("own", ()):  # a tool result this plugin masked: its labels are ones it showed
+                shown.update(LABEL_RX.findall(masked))
             out.append(masked)
         return out
 
@@ -578,13 +684,62 @@ class OpamiProtect(CustomGuardrail):
 
     # -- the hook LiteLLM calls, before the model call and on the answer
 
+    @staticmethod
+    def _is_mcp(request_data, logging_obj):
+        """Whether LiteLLM is asking about an MCP tool call (its arguments, or its result)."""
+        kind = getattr(logging_obj, "call_type", None) or request_data.get("call_type")
+        return bool(request_data.get("mcp_tool_name") or "mcp_tool_call_metadata" in request_data
+                    or str(getattr(kind, "value", kind)) == "call_mcp_tool")
+
     async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        mcp = self._is_mcp(request_data, logging_obj)
+        counted = (input_type == "request") != mcp  # a request, or the result of an MCP tool
+        tally, error = new_tally(), None
+        token = _tally.set(tally)
+        try:
+            out = await self._apply(inputs, request_data, input_type, logging_obj, mcp)
+        except Exception as e:
+            if self.monitor and self.on_error == "allow":
+                log.warning("Opami Protect: the request was let through after an error (%s): monitor mode does not stop traffic", type(e).__name__)
+                tally["errors"] += 1
+                out = inputs
+            elif getattr(e, "opami_refusal", False):
+                tally["refused"] += 1
+                error = e
+            else:
+                raise
+        finally:
+            _tally.reset(token)
+        await self._record(request_data, logging_obj, mcp, counted, tally)
+        if error:
+            raise error
+        return out
+
+    async def _record(self, request_data, logging_obj, mcp, counted, tally):
+        """Adds this call to today's counters: per key, model and direction. Counts only."""
+        if not (counted or tally["refused"] or tally["errors"]):
+            return
+        try:
+            tally["requests"], tally["flagged"] = int(counted), int(counted and tally["detections"] > 0)
+            scopes = self._scopes(request_data, logging_obj, mcp)
+            ident = self._identity(request_data, logging_obj, mcp)
+            who = next((str(d[n]) for n in ALIAS_FIELDS for d in scopes if d.get(n)), None) or (
+                ident.owner.split("\x1e")[0][:8] if ident.known else "no-key")
+            model = str(next((d["model"] for d in scopes if d.get("model")), "unknown"))
+            row = ROW_SEP.join((who, model, "tool_result" if mcp else "request"))
+            await self.store.stats_add(datetime.now(timezone.utc).strftime("%Y-%m-%d"), {row: tally})
+        except Exception as e:
+            log.warning("Opami Protect: the counters could not be written (%s)", type(e).__name__)
+
+    async def _apply(self, inputs, request_data, input_type, logging_obj, mcp):
+        if mcp:
+            return await self._apply_mcp(inputs, request_data, input_type, logging_obj)
         # first of all, also for a request with no text at all
-        if input_type == "request" and self.attachments == "block" and (inputs.get("images") or _has_attachment(request_data)):
+        if input_type == "request" and not self.monitor and self.attachments == "block" and (inputs.get("images") or _has_attachment(request_data)):
             raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
         texts = inputs.get("texts") or []
         ident = self._identity(request_data)
-        if input_type != "request":
+        if input_type != "request" and not self.monitor:
             await self._link_response(ident, getattr(request_data.get("response"), "id", None), self._get_call(request_data, ident))
         if not texts and not inputs.get("tool_calls"):
             return inputs
@@ -628,9 +783,11 @@ class OpamiProtect(CustomGuardrail):
                     async def mask_one(s):
                         return (await self._mask([s], memory, shown))[0] if len(s) > 2 else s
 
-                    if texts:
-                        inputs["texts"] = await self._mask(texts, memory, shown)
-                    await self._tool_calls(inputs, mask_one)
+                    masked = await self._mask(texts, memory, shown) if texts else texts
+                    # monitor mode counts what the API finds, and sends the original on
+                    await self._tool_calls({"tool_calls": copy.deepcopy(inputs.get("tool_calls"))} if self.monitor else inputs, mask_one)
+                    if texts and not self.monitor:
+                        inputs["texts"] = masked
                 finally:
                     _deadline.reset(token)
                 if named:
@@ -645,6 +802,9 @@ class OpamiProtect(CustomGuardrail):
         state = self._get_call(request_data, ident, pop=not stream)
         memory = self._mine(await self.store.load(state["conv"]), ident) if state else None
         if not memory:
+            return inputs
+        if self.monitor:  # nothing is restored, but the answer comes back as history: it is known, and not billed
+            await self._remember(state, ident, [(t, t) for t in texts])
             return inputs
         # only labels this very call showed to the model are put back: a label from elsewhere, or
         # one the user typed, stays as it is
@@ -667,12 +827,64 @@ class OpamiProtect(CustomGuardrail):
             await self._remember(state, ident, zip(restored, texts))
         return inputs
 
+    # -- MCP tool calls: LiteLLM asks the guardrail about the arguments of a call (pre_mcp_call, input_type
+    # "request") and about its result (post_mcp_call, input_type "response"). Here it is the other way round
+    # from a model call: the arguments carry labels the model wrote and go to a tool that needs the real
+    # values, and the result carries real values and goes to the model.
+
+    async def _apply_mcp(self, inputs, request_data, input_type, logging_obj):
+        texts = inputs.get("texts") or []
+        if not texts:
+            return inputs
+        ident = self._identity(request_data, logging_obj, mcp=True)
+        # The conversation is the session the caller names on the call; without one the call cannot be
+        # tied to a conversation. A caller whose key is unknown is never tied to one.
+        named = self._session(request_data, logging_obj, mcp=True) if ident.known else None
+        entry = self._key("s", ident.owner, ident.who, named) if named else None
+        if input_type == "request":
+            memory = self._mine(await self.store.load(entry), ident) if entry else None
+            if memory and not self.monitor:  # every label of the conversation is one the model was shown
+                values = values_of(memory["table"])
+                inputs["texts"] = [restore(t, values) if isinstance(t, str) else t for t in texts]
+            return inputs
+
+        async def mask_all(memory):
+            shown = set()
+            out = [(await self._mask([t], memory, shown))[0] if isinstance(t, str) and len(t) > 2 else t for t in texts]
+            own = memory.setdefault("own", {})
+            for before, after in zip(texts, out):
+                if isinstance(after, str) and after != before:  # it comes back as history: known, and its labels are shown
+                    memory["msgs"][self._fp(after)] = after
+                    own[self._fp(after)] = 1
+            while len(own) > 500:
+                own.pop(next(iter(own)))
+            return out
+
+        token = _deadline.set(time.monotonic() + self.deadline)
+        try:
+            if entry:
+                async with self._locked(entry):
+                    memory = self._mine(await self.store.load(entry), ident) or {"table": {}, "msgs": {}}
+                    masked = await mask_all(memory)
+                    memory["o"] = self._tag(ident)
+                    await self.store.save(entry, memory)
+            else:  # a table that lives for this call only, and nothing to restore later
+                masked = await mask_all({"table": {}, "msgs": {}})
+        finally:
+            _deadline.reset(token)
+        if not self.monitor:
+            inputs["texts"] = masked
+        return inputs
+
     # -- the checks LiteLLM makes for every request, also one with no text
 
     async def async_scan_request_attachments(self, data, call_type=None, **kwargs):
         """LiteLLM calls this before the model for every request, while apply_guardrail is not called for
         a request without text (an image alone)."""
-        if self.attachments == "block" and _has_attachment(data):
+        if self.attachments == "block" and not self.monitor and _has_attachment(data):
+            tally = new_tally()
+            tally["refused"] = 1
+            await self._record(data, None, False, True, tally)
             raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
 
     # -- streams of chat completions and of the Responses API
@@ -776,6 +988,25 @@ class OpamiProtect(CustomGuardrail):
         text. What is held back is released when the stream ends, also when it ends with an error."""
         ident = self._identity(request_data)
         state = self._get_call(request_data, ident)
+        if self.monitor:  # nothing is restored, the answer is only noted as known history
+            said = {}
+            try:
+                async for item in response:
+                    for choice in getattr(item, "choices", None) or []:
+                        part = getattr(getattr(choice, "delta", None), "content", None)
+                        if isinstance(part, str):
+                            said[("t", getattr(choice, "index", 0))] = said.get(("t", getattr(choice, "index", 0)), "") + part
+                    kind = str(getattr(_get(item, "type"), "value", _get(item, "type")))
+                    if kind == "response.output_text.delta" and isinstance(_get(item, "delta"), str):
+                        k = (_get(item, "item_id"), _get(item, "content_index"))
+                        said[k] = said.get(k, "") + _get(item, "delta")
+                    yield item
+            finally:
+                self._get_call(request_data, ident, pop=True)
+            memory = self._mine(await self.store.load(state["conv"]), ident) if state else None
+            if memory:
+                await self._remember(state, ident, [(t, t) for t in said.values()])
+            return
         memory = self._mine(await self.store.load(state["conv"]), ident) if state else None
         values = {k: v for k, v in values_of(memory["table"]).items() if k in set(state["shown"])} if memory else {}
         streams, linked, finished = {}, False, False
@@ -812,3 +1043,109 @@ class OpamiProtect(CustomGuardrail):
             except Exception:
                 pass
 
+
+
+# ---------------- the report ----------------
+
+def summarize(rows_by_day, days):
+    """The counters of the given days, in total and by key, by model and by direction."""
+    out = {"total": new_tally(), "by_key": {}, "by_model": {}, "by_direction": {}}
+    for day in days:
+        for row, tally in (rows_by_day.get(day) or {}).items():
+            who, model, direction = (row.split(ROW_SEP) + ["", "", ""])[:3]
+            merge_rows({"all": out["total"]}, {"all": tally})
+            for table, name in (("by_key", who), ("by_model", model), ("by_direction", direction)):
+                merge_rows(out[table], {name: tally})
+    return out
+
+
+def build_report(rows_by_day, days, today):
+    """The counters of the last `days` days, and of the `days` days before them, as plain numbers."""
+    day = lambda back: (today - timedelta(days=back)).isoformat()
+    now, before = [day(i) for i in range(days - 1, -1, -1)], [day(i) for i in range(2 * days - 1, days - 1, -1)]
+    return {"period": {"from": now[0], "to": now[-1], "days": days},
+            "current": summarize(rows_by_day, now), "previous": summarize(rows_by_day, before)}
+
+
+def _share(t):
+    return 100.0 * t["flagged"] / t["requests"] if t["requests"] else 0.0
+
+
+def _change(now, before):
+    return "no earlier data" if not before else f"{100.0 * (now - before) / before:+.0f}% on the period before ({before:,})"
+
+
+def render_text(rep):
+    """The report as plain text a manager can read. Counts only: no value and no text of any request."""
+    cur, prev, per = rep["current"]["total"], rep["previous"]["total"], rep["period"]
+    lines = [f"Opami Protect report: {per['from']} to {per['to']} ({per['days']} days)", ""]
+    lines.append(f"Requests checked:                 {cur['requests']:,}")
+    if prev["requests"]:
+        lines.append(f"Requests with private data:       {cur['flagged']:,} ({_share(cur):.1f}%), "
+                     f"{_share(cur) - _share(prev):+.1f} points against the period before ({_share(prev):.1f}%)")
+    else:
+        lines.append(f"Requests with private data:       {cur['flagged']:,} ({_share(cur):.1f}%), no earlier data")
+    lines.append(f"Private details found:            {cur['detections']:,}, {_change(cur['detections'], prev['detections'])}")
+    lines.append(f"Sent for detection:               {cur['chars']:,} characters")
+    lines.append(f"Requests refused:                 {cur['refused']:,}")
+    lines.append(f"Errors let through (monitor):     {cur['errors']:,}")
+    lines += ["", "Most common types of private data"]
+    kinds = sorted(cur["types"].items(), key=lambda kv: -kv[1])[:10]
+    lines += [f"  {n:>8,}  {kind}" for kind, n in kinds] or ["  none found"]
+    for title, table in (("By key", "by_key"), ("By model", "by_model"), ("By direction", "by_direction")):
+        lines += ["", title, f"  {'':<28}{'requests':>10}{'with data':>11}{'share':>8}{'details':>10}"]
+        for name, t in sorted(rep["current"][table].items(), key=lambda kv: -kv[1]["detections"])[:10]:
+            lines.append(f"  {name[:27]:<28}{t['requests']:>10,}{t['flagged']:>11,}{_share(t):>7.1f}%{t['detections']:>10,}")
+    lines += ["", "What masking would have changed",
+              f"  Masking would send no more text than this report: the {cur['chars']:,} characters were already sent to Opami Protect for detection."
+              f" It would have kept {cur['private_chars']:,} characters of private data ({cur['detections']:,} details) away from the models."]
+    return "\n".join(lines) + "\n"
+
+
+def render_report(rep, fmt):
+    if fmt == "json":
+        return json.dumps(rep, indent=1, sort_keys=True) + "\n"
+    text = render_text(rep)
+    if fmt == "html":
+        import html
+        return ("<!doctype html><meta charset=\"utf-8\"><title>Opami Protect report</title>"
+                f"<pre style=\"font: 14px/1.5 ui-monospace, monospace\">{html.escape(text)}</pre>\n")
+    return text
+
+
+def main(argv=None):
+    """`python -m opami_guardrail report --days 7`: the counters from the gateway's Redis."""
+    ap = argparse.ArgumentParser(prog="python -m opami_guardrail", description="Opami Protect for LiteLLM")
+    sub = ap.add_subparsers(dest="command", required=True)
+    r = sub.add_parser("report", help="what private data the gateway sent on, from the counters")
+    r.add_argument("--days", type=int, default=7)
+    r.add_argument("--format", choices=("md", "html", "json"), default="md")
+    r.add_argument("--out", help="write the report to this file instead of the screen")
+    args = ap.parse_args(argv)
+    url, key = os.environ.get("OPAMI_REDIS_URL"), os.environ.get("OPAMI_API_KEY")
+    if not (url and key):
+        print("The counters are kept in the gateway's Redis. Set OPAMI_REDIS_URL and OPAMI_API_KEY to the values the gateway uses.\n"
+              "Without Redis the counters exist only inside the running gateway process, and no report can be made from them.", file=sys.stderr)
+        return 2
+    if not 1 <= args.days <= STATS_DAYS // 2:
+        print(f"--days must be between 1 and {STATS_DAYS // 2}: the counters are kept {STATS_DAYS} days and the report compares two periods.", file=sys.stderr)
+        return 2
+    today = datetime.now(timezone.utc).date()
+    store = RedisStore(url, 3600, key.encode())
+    rows = asyncio.run(store.stats_read([(today - timedelta(days=i)).isoformat() for i in range(2 * args.days)]))
+    out = render_report(build_report(rows, args.days, today), args.format)
+    if args.out:
+        with open(args.out, "w") as f:
+            f.write(out)
+    else:
+        sys.stdout.write(out)
+    return 0
+
+
+def report_main():
+    """The command `opami-protect-report`."""
+    sys.exit(main(["report"] + sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

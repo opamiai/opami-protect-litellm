@@ -66,3 +66,5 @@ jobs:
         # The checks listed in compat/RESULTS.md as known limits fail on purpose: they are findings, not regressions.
         # This step runs them and compares with that list.
         run: .venv/bin/python compat/run.py --json compat/result.json --expect-known-limits
+      - name: Run the compatibility checks of monitor mode
+        run: .venv/bin/python compat/run.py --monitor --expect-known-limits

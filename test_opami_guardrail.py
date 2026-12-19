@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
 os.environ.setdefault("OPAMI_API_KEY", "opk_test")
@@ -661,6 +662,9 @@ class FakeRedis:
     async def set(self, key, value, ex=None):
         self.kv[key], self.ttls[key] = value, ex
 
+    async def get(self, key):
+        return self.kv.get(key)
+
     def lock(self, name, timeout=None, blocking_timeout=None):
         outer = self
         outer.lock_args = (name, timeout, blocking_timeout)
@@ -717,6 +721,275 @@ def test_the_redis_store_encrypts_sets_a_ttl_and_handles_its_lock():
     else:
         raise AssertionError("not refused")
     assert plugin().deadline == 100 and RedisStore(None, 1, b"k", client=r).lock_timeout > plugin().deadline
+
+
+# ---- MCP tool calls
+
+def mcp_call(g, texts, input_type, session=None, key="k1", logging_obj=True, extra=None):
+    """What LiteLLM hands the guardrail for an MCP call: the arguments (request) or the result (response)."""
+    details = {"litellm_params": {"metadata": {"user_api_key_hash": key}, **({"litellm_session_id": session} if session else {})}}
+    data = {"mcp_tool_name": "lookup_customer", "litellm_metadata": {"user_api_key_token": key}, **(extra or {})} if input_type == "request" \
+        else {**details, "call_type": "call_mcp_tool", "mcp_tool_call_metadata": {"name": "lookup_customer"}}
+    lo = NS(call_type="call_mcp_tool", model_call_details=details) if logging_obj else None
+    inputs = {"texts": list(texts)}
+    if input_type == "request":
+        inputs["tools"] = [{"type": "function"}]
+    return asyncio.run(g.apply_guardrail(inputs, data, input_type, lo))["texts"]
+
+
+def test_labels_in_the_arguments_of_an_mcp_call_are_put_back_before_the_tool_and_nothing_is_sent_to_the_api():
+    g = plugin()
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k1"}, session="s")
+    n = len(g.calls)
+    assert mcp_call(g, ["Find a customer by name.", "[PERSON_1]", "Lisbon"], "request", session="s") == ["Find a customer by name.", "Marta Kowalczyk", "Lisbon"]
+    assert len(g.calls) == n
+    # another key, no session, or a label the conversation never made: left as it is
+    assert mcp_call(g, ["[PERSON_1]"], "request", session="s", key="k2") == ["[PERSON_1]"]
+    assert mcp_call(g, ["[PERSON_1]"], "request") == ["[PERSON_1]"]
+    assert mcp_call(g, ["[PERSON_7]"], "request", session="s") == ["[PERSON_7]"]
+
+
+def test_the_result_of_an_mcp_tool_is_masked_with_the_conversations_table_and_comes_back_as_history_without_a_new_call():
+    g = plugin()
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k1"}, session="s")
+    result = ["Record for Marta Kowalczyk, manager Henrik Solberg.", "ok", "marta@example.com"]
+    out = mcp_call(g, result, "response", session="s")
+    assert out == ["Record for [PERSON_1], manager [PERSON_2].", "ok", "[EMAIL_1]"]
+    # the model asks about them: the application sends the tool result back as a message. It is known, and its labels are restored
+    n = len(g.calls)
+    sent, back = call(g, [out[0]], lambda t: "Write to [PERSON_2].", meta={"user_api_key_hash": "k1"}, session="s")
+    assert sent == [out[0]] and back == "Write to Henrik Solberg." and len(g.calls) == n
+
+
+def test_an_mcp_call_that_cannot_be_tied_to_a_conversation_gets_a_table_for_that_call_only():
+    g = plugin()
+    a = mcp_call(g, ["Marta Kowalczyk and Henrik Solberg"], "response")
+    b = mcp_call(g, ["Henrik Solberg"], "response")
+    assert a == ["[PERSON_1] and [PERSON_2]"] and b == ["[PERSON_1]"]   # nothing is kept between the two
+    assert not g.store.data and not g.store.ptrs
+    # a caller whose key is unknown is never tied to a session
+    assert mcp_call(g, ["Marta Kowalczyk"], "response", key="") == ["[PERSON_1]"] and not g.store.data
+
+
+def test_the_result_of_an_mcp_tool_fails_closed():
+    g = OpamiProtect(api_key="opk_test")
+
+    async def down(*a, **k):
+        import httpx
+        raise httpx.ConnectError("down")
+    g.http.post = down
+    import opami_guardrail as og
+    real, og.asyncio.sleep = asyncio.sleep, (lambda t, *a: real(0))
+    try:
+        mcp_call(g, ["Marta Kowalczyk"], "response", session="s")
+    except Exception as e:
+        assert "could not be reached" in str(e) and "Marta" not in str(e)
+    else:
+        raise AssertionError("the result got through")
+    finally:
+        og.asyncio.sleep = real
+
+
+def test_the_scan_of_a_tool_description_calls_nothing_and_an_mcp_call_is_recognised_in_both_phases():
+    g = plugin()
+    assert g._is_mcp({"mcp_tool_name": "x"}, None) and g._is_mcp({"mcp_tool_call_metadata": {}}, None)
+    assert g._is_mcp({}, NS(call_type="call_mcp_tool")) and g._is_mcp({"call_type": "call_mcp_tool"}, None)
+    assert not g._is_mcp({"messages": []}, NS(call_type="acompletion"))
+    assert mcp_call(g, ["Find a customer by name."], "request", logging_obj=False) == ["Find a customer by name."] and not g.calls
+
+
+# ---- counters and monitor mode
+
+def fake_api_post(g):
+    """The API as a stub behind the real _detect, so that the counters see real answers."""
+    g.sent = []
+
+    async def post(url, json=None, headers=None, timeout=None):
+        g.sent.append(json["text"])
+        entries = list((json["labels"] or {}).get("entries") or [])
+        text = json["text"]
+        for name, ty in NAMES.items():
+            if name in text and not any(e["text"] == name for e in entries):
+                n = 1 + max([int(e["placeholder"].strip("[]").rsplit("_", 1)[1]) for e in entries if e["placeholder"].startswith("[" + WORD[ty] + "_")] or [0])
+                entries.append({"placeholder": f"[{WORD[ty]}_{n}]", "text": name, "type": ty})
+        for e in entries:
+            text = text.replace(e["text"], e["placeholder"])
+        return Reply(200, body={"placeholder_text": text, "labels": {"language": "en", "entries": entries}, "usage": {"characters": len(json["text"])}})
+    g.http.post = post
+    return g
+
+
+def api_plugin(**opts):
+    return fake_api_post(OpamiProtect(api_key="opk_test", **opts))
+
+
+def stats(g):
+    return g.store.stats[next(iter(g.store.stats))]
+
+
+def test_monitor_mode_sends_the_original_text_on_restores_nothing_and_still_sends_only_new_text_to_the_api():
+    g = api_plugin(mode_of_work="monitor")
+    meta = {"user_api_key_hash": "k1"}
+    sent, back = call(g, ["Marta Kowalczyk wrote."], lambda t: "Ask [PERSON_1].", meta=meta, session="s")
+    assert sent == ["Marta Kowalczyk wrote."] and back == "Ask [PERSON_1]."           # original on, nothing restored
+    sent, _ = call(g, ["Marta Kowalczyk wrote.", "Henrik Solberg too."], lambda t: "x", meta=meta, session="s")
+    assert sent == ["Marta Kowalczyk wrote.", "Henrik Solberg too."]
+    assert g.sent == ["Marta Kowalczyk wrote.", "Henrik Solberg too."]               # each new text once, as in protect mode
+    # tool-call arguments too
+    tc = {"function": {"name": "f", "arguments": json.dumps({"to": "Marta Kowalczyk"})}}
+    out = asyncio.run(g.apply_guardrail({"texts": ["hi"], "tool_calls": [tc]}, {"messages": [], "metadata": meta}, "request"))
+    assert json.loads(out["tool_calls"][0]["function"]["arguments"]) == {"to": "Marta Kowalczyk"}
+    # an image is not refused in monitor mode, and a stream passes as it is
+    g.attachments = "block"
+    img = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}
+    asyncio.run(g.async_scan_request_attachments(data=img, call_type="completion"))
+    got = asyncio.run(run_stream(g, [chunk(content="Hi [PERSON_1]"), chunk(finish="stop")], {"messages": [], "metadata": meta, "stream": True}))
+    assert got[0].choices[0].delta.content == "Hi [PERSON_1]"
+    # an MCP result is detected and counted, and goes on unchanged
+    assert mcp_call(g, ["Henrik Solberg"], "response") == ["Henrik Solberg"] and mcp_call(g, ["[PERSON_1]"], "request", session="s") == ["[PERSON_1]"]
+
+
+def test_the_counters_hold_numbers_by_day_key_model_and_direction_and_no_value():
+    g = api_plugin()
+    meta = {"user_api_key_hash": "abcdef0123456789", "user_api_key_alias": "sales-bot"}
+    call(g, ["Marta Kowalczyk, marta@example.com wrote."], lambda t: "ok", meta=meta, session="s", model="gpt-x")
+    call(g, ["Nothing private here at all."], lambda t: "ok", meta=meta, session="t", model="gpt-x")
+    mcp_call(g, ["Henrik Solberg"], "response", session="s")
+    day = next(iter(g.store.stats))
+    assert day == datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    rows = g.store.stats[day]
+    req = rows["sales-bot\x1fgpt-x\x1frequest"]
+    assert (req["requests"], req["flagged"], req["detections"]) == (2, 1, 2) and req["types"] == {"person.name.full": 1, "contact.email": 1}
+    assert req["chars"] == len("Marta Kowalczyk, marta@example.com wrote.") + len("Nothing private here at all.") and req["private_chars"] == len("Marta Kowalczyk") + len("marta@example.com")
+    assert [r for r in rows if r.endswith("tool_result")] and sum(r["detections"] for k, r in rows.items() if k.endswith("tool_result")) == 1
+    blob = json.dumps(g.store.stats)
+    assert not any(v in blob for v in ("Marta", "Henrik", "marta@", "wrote", "abcdef0123456789"))
+    # without an alias the key is shown as the first 8 characters of its hash
+    call(g, ["Henrik Solberg called."], lambda t: "ok", meta={"user_api_key_hash": "abcdef0123456789"}, model="gpt-y")
+    assert any(k.startswith("abcdef01\x1fgpt-y") for k in g.store.stats[day])
+
+
+def test_refusals_and_errors_are_counted_and_each_error_setting_does_what_it_says():
+    import httpx
+    import opami_guardrail as og
+    real, og.asyncio.sleep = asyncio.sleep, (lambda t, *a: real(0))
+
+    async def down(*a, **k):
+        raise httpx.ConnectError("down")
+    try:
+        def run(**opts):
+            g = OpamiProtect(api_key="opk_test", **opts)
+            g.http.post = down
+            req = {"messages": [], "metadata": {"user_api_key_hash": "k1"}, "model": "m"}
+            try:
+                out = asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, req, "request"))
+            except Exception as e:
+                return g, e
+            return g, out
+        g, e = run()                                                             # protect: refused, and counted
+        assert "could not be reached" in str(e) and next(iter(stats(g).values()))["refused"] == 1
+        g, out = run(mode_of_work="monitor")                                     # monitor, default: let through
+        assert out == {"texts": ["Marta Kowalczyk wrote."]} and next(iter(stats(g).values()))["errors"] == 1
+        g, e = run(mode_of_work="monitor", monitor_on_error="block")             # monitor, block: refused
+        assert "could not be reached" in str(e) and next(iter(stats(g).values()))["refused"] == 1
+        g, out = run(mode_of_work="monitor", monitor_on_error="allow")
+        assert out["texts"] == ["Marta Kowalczyk wrote."]
+    finally:
+        og.asyncio.sleep = real
+    for bad in ({"mode_of_work": "watch"}, {"monitor_on_error": "maybe"}):
+        try:
+            OpamiProtect(api_key="opk_test", **bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted " + str(bad))
+    assert OpamiProtect(api_key="opk_test").mode == "protect" and OpamiProtect(api_key="opk_test").on_error == "allow"
+
+
+def test_the_counters_are_kept_100_days_in_memory_and_in_redis_encrypted():
+    from opami_guardrail import MemoryStore, RedisStore, new_tally
+    one = {"k\x1fm\x1frequest": {**new_tally(), "requests": 1, "types": {"person.name.full": 2}}}
+
+    async def go():
+        m = MemoryStore(60)
+        for i in range(105):
+            await m.stats_add(f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}", one)
+        assert len(m.stats) == 100 and "2026-01-01" not in m.stats and "2026-04-17" in m.stats
+        await m.stats_add("2026-04-17", one)
+        assert m.stats["2026-04-17"]["k\x1fm\x1frequest"]["requests"] == 2 and m.stats["2026-04-17"]["k\x1fm\x1frequest"]["types"] == {"person.name.full": 4}
+        r = FakeRedis()
+        s = RedisStore(None, 600, b"opk_test", client=r)
+        await s.stats_add("2026-12-19", one)
+        await s.stats_add("2026-12-19", one)
+        assert r.ttls["opami:stats:2026-12-19"] == 101 * 86400 and b"request" not in r.kv["opami:stats:2026-12-19"]
+        assert (await s.stats_read(["2026-12-19", "2026-12-18"])) == {"2026-12-19": {"k\x1fm\x1frequest": {**new_tally(), "requests": 2, "types": {"person.name.full": 4}}}}
+    asyncio.run(go())
+
+
+def fixed_counters():
+    t = lambda **k: {**__import__("opami_guardrail").new_tally(), **k}
+    rows = {"2026-12-18": {"sales-bot\x1fgpt-x\x1frequest": t(requests=100, flagged=30, detections=70, chars=40000, private_chars=900, types={"person.name.full": 50, "contact.email": 20}),
+                           "abcdef01\x1fgpt-y\x1frequest": t(requests=20, flagged=2, detections=2, chars=3000, private_chars=40, refused=1, types={"contact.email": 2}),
+                           "sales-bot\x1fMCP: lookup\x1ftool_result": t(requests=10, flagged=10, detections=30, chars=8000, private_chars=600, types={"person.name.full": 30})},
+            "2026-12-10": {"sales-bot\x1fgpt-x\x1frequest": t(requests=100, flagged=10, detections=20, chars=30000, private_chars=300, types={"person.name.full": 20})}}
+    return rows
+
+
+def test_the_report_on_fixed_counters():
+    from datetime import date
+    from opami_guardrail import build_report, render_report, render_text
+    rep = build_report(fixed_counters(), 7, date(2026, 12, 19))
+    assert rep["period"] == {"from": "2026-12-13", "to": "2026-12-19", "days": 7}
+    cur, prev = rep["current"]["total"], rep["previous"]["total"]
+    assert (cur["requests"], cur["flagged"], cur["detections"], cur["chars"], cur["refused"]) == (130, 42, 102, 51000, 1) and (prev["requests"], prev["detections"]) == (100, 20)
+    text = render_text(rep)
+    assert "Opami Protect report: 2026-12-13 to 2026-12-19 (7 days)" in text
+    assert "Requests checked:                 130" in text
+    assert "Requests with private data:       42 (32.3%), +22.3 points against the period before (10.0%)" in text
+    assert "Private details found:            102, +410% on the period before (20)" in text
+    assert "Sent for detection:               51,000 characters" in text
+    types = text.split("Most common types of private data\n")[1].split("\n\n")[0].split("\n")
+    assert types[0].strip().endswith("person.name.full") and "80" in types[0] and "contact.email" in types[1]
+    assert "sales-bot" in text and "abcdef01" in text and "MCP: lookup" in text and "tool_result" in text
+    assert "kept 1,540 characters of private data (102 details) away from the models" in text
+    assert json.loads(render_report(rep, "json"))["current"]["total"]["requests"] == 130
+    assert render_report(rep, "html").startswith("<!doctype html>") and "&" not in render_report(rep, "html").split("<pre")[1].split("</pre>")[0].replace("&amp;", "").replace("&lt;", "").replace("&gt;", "")
+    # no earlier data
+    assert "no earlier data" in render_text(build_report(fixed_counters(), 7, date(2026, 12, 24)))
+
+
+def test_the_report_command_needs_redis_and_reads_the_counters_from_it():
+    import io
+    import opami_guardrail as og
+    from contextlib import redirect_stderr, redirect_stdout
+    env = {k: os.environ.pop(k, None) for k in ("OPAMI_REDIS_URL",)}
+    err = io.StringIO()
+    with redirect_stderr(err):
+        assert og.main(["report", "--days", "7"]) == 2
+    assert "Redis" in err.getvalue()
+    os.environ["OPAMI_REDIS_URL"] = "redis://x"
+    fake = FakeRedis()
+    real = og.RedisStore.__init__
+
+    def init(self, url, ttl, secret, lock_timeout=130, client=None):
+        real(self, url, ttl, secret, lock_timeout, client=fake)
+    og.RedisStore.__init__ = init
+    try:
+        store = og.RedisStore(None, 600, b"opk_test")
+        today = datetime.now(timezone.utc).date().isoformat()
+        asyncio.run(store.stats_add(today, {"k\x1fm\x1frequest": {**og.new_tally(), "requests": 4, "flagged": 1, "detections": 2, "chars": 100, "types": {"contact.email": 2}}}))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            assert og.main(["report", "--days", "7", "--format", "json"]) == 0
+        assert json.loads(out.getvalue())["current"]["total"]["detections"] == 2
+        with redirect_stderr(io.StringIO()) as e2:
+            assert og.main(["report", "--days", "90"]) == 2
+    finally:
+        og.RedisStore.__init__ = real
+        os.environ.pop("OPAMI_REDIS_URL", None)
+        for k, v in env.items():
+            if v is not None:
+                os.environ[k] = v
 
 
 if __name__ == "__main__":

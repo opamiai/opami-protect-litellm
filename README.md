@@ -68,7 +68,96 @@ Set these as environment variables on the gateway.
 | `OPAMI_BASE_URL` | `https://api-protect.opami.ai` | The API address. |
 | `OPAMI_CONCURRENCY` | `4` | Calls to the API this gateway process makes at the same time. |
 | `OPAMI_DEADLINE` | `100` | Seconds the calls to the API of one request may take, all together, retries included. Beyond it the request is refused. |
+| `OPAMI_MODE` | `protect` | `protect` masks and restores. `monitor` detects and counts, and sends the original text on. See "See what leaves first". |
+| `OPAMI_MONITOR_ON_ERROR` | `allow` | Monitor mode only: what to do when Opami Protect fails. `allow` lets the request through, `block` refuses it. |
 | `OPAMI_ATTACHMENTS` | `allow` | What to do with a request that carries a file or an image: `allow` lets it through unchanged, `block` refuses the request. See Limits. |
+
+## See what leaves first (monitor mode)
+
+If you are not ready to mask, first look at what private data goes through your gateway. In monitor mode the plugin asks Opami Protect about each new text exactly as in protect mode (the same cache, so you pay for new text only), counts what it finds, and sends the **original** text on. It masks nothing and restores nothing.
+
+```shell
+export OPAMI_MODE=monitor
+export OPAMI_REDIS_URL=redis://redis:6379/0   # the counters are read from Redis
+```
+
+- **If Opami Protect fails**, monitor mode lets the request through by default (`OPAMI_MONITOR_ON_ERROR=allow`): monitoring must not take a gateway down. Set `OPAMI_MONITOR_ON_ERROR=block` if you want the request refused instead. The report counts both.
+- **Files and images** are not refused in monitor mode, whatever `OPAMI_ATTACHMENTS` says.
+- **In both modes** the plugin keeps counters: numbers only, never a value or a piece of text. Per UTC day, per key (the key alias, else the first 8 characters of the key hash), per model and per direction (`request`, `tool_result`): requests checked, requests with private data, details found per type of private data, characters sent to Opami Protect, characters of private data found, requests refused and errors let through. Only the new text of a request is counted, so a history that is sent again each turn is not counted twice. The counters are encrypted like the rest of the memory and kept for 100 days.
+- **The report** is read from Redis:
+
+  ```shell
+  python -m opami_guardrail report --days 7                       # text, to the screen
+  python -m opami_guardrail report --days 7 --format html --out weekly.html
+  opami-protect-report --days 7 --format json                      # the same command, installed with the package
+  ```
+
+  It needs `OPAMI_REDIS_URL` and `OPAMI_API_KEY` set to the values of the gateway. Without Redis the counters live inside the running gateway process, LiteLLM gives a guardrail no clean way to serve a route, and no report can be made from them: monitor reports need Redis.
+
+A cron line for a weekly report on Monday morning:
+
+```shell
+0 7 * * 1  OPAMI_REDIS_URL=redis://redis:6379/0 OPAMI_API_KEY=... python -m opami_guardrail report --days 7 --out /var/reports/opami-$(date +\%F).txt
+```
+
+A sample, made from invented counters:
+
+```text
+Opami Protect report: 2026-12-13 to 2026-12-19 (7 days)
+
+Requests checked:                 3,970
+Requests with private data:       972 (24.5%), +11.1 points against the period before (13.4%)
+Private details found:            2,716, +145% on the period before (1,110)
+Sent for detection:               4,490,000 characters
+Requests refused:                 2
+Errors let through (monitor):     0
+
+Most common types of private data
+     1,606  person.name.full
+       812  contact.email
+       164  contact.phone
+       134  finance.iban
+
+By key
+                                requests  with data   share   details
+  sales-bot                        1,560        782   50.1%     2,451
+  support                          2,410        190    7.9%       265
+
+By model
+                                requests  with data   share   details
+  gpt-4o                           1,180        402   34.1%     1,311
+  MCP: lookup_customer               380        380  100.0%     1,140
+  gpt-4o-mini                      2,410        190    7.9%       265
+
+By direction
+                                requests  with data   share   details
+  request                          3,590        592   16.5%     1,576
+  tool_result                        380        380  100.0%     1,140
+
+What masking would have changed
+  Masking would send no more text than this report: the 4,490,000 characters were already sent to Opami Protect for detection. It would have kept 41,100 characters of private data (2,716 details) away from the models.```
+
+## MCP tool calls
+
+LiteLLM can proxy MCP servers and run guardrails on that traffic. With the two MCP modes the plugin keeps the same promises for a tool call as for a model call:
+
+```yaml
+guardrails:
+  - guardrail_name: "opami-protect"
+    litellm_params:
+      guardrail: opami_guardrail.OpamiProtect
+      mode: [pre_call, post_call, pre_mcp_call, post_mcp_call]
+      api_key: os.environ/OPAMI_API_KEY
+      default_on: true
+```
+
+- **Before the tool (`pre_mcp_call`):** labels in the arguments of the call are put back to the real values, so the tool receives real data, as a restored function call does. Only labels of the conversation's own table are restored. Nothing is sent to Opami Protect for this.
+- **After the tool (`post_mcp_call`):** every text block of the result, and every string in its structured content, is masked with the conversation's table before it goes back to the model. This is new text and is billed once. If Opami Protect cannot be reached, the result is withheld and the call fails. The tool has already run by then: only its result is held back.
+- **Which conversation:** an MCP call carries no conversation of its own. The plugin ties it to a conversation by the session id the call names (`litellm_session_id`, the same value you send on the chat requests) and by the LiteLLM key that makes the call; the key must be the one the chat requests use. If the key is the same and the session id matches, the call uses the conversation's table: the same person has the same label in the chat and in the tool result, and a masked result that comes back to the plugin as a message is known and not billed again.
+- **A call that cannot be tied to a conversation** (no session id, or no key): the result is masked with a table that lives for that call only, and nothing is restored in the arguments. The labels of such a result (`[PERSON_1]`) may then be the same words as labels of the conversation for other people. Send the session id on the MCP call.
+- **Checked** through the proxy's REST route for tool calls (`/mcp-rest/tools/call`), with `litellm_session_id` in the body, on the four LiteLLM versions below. The `/mcp` transport runs the same LiteLLM hooks; we did not run the session id through it.
+- **LiteLLM versions:** all four tested versions run `pre_mcp_call` and `post_mcp_call` guardrails. On a LiteLLM that does not, the plugin logs a warning at start and MCP traffic is not covered.
+- **Not covered:** the descriptions and schemas of MCP tools are passed as they are. Strings of 1 or 2 characters in a result are not masked. A result whose structured content has a key or a number that a masking rule matches is refused by LiteLLM, as it cannot be masked without changing the payload. `during_mcp_call` is not used.
 
 ## Conversations
 
@@ -113,14 +202,14 @@ What Redis receives is encrypted with AES-256-GCM, with a key derived from your 
 
 Tested with real LiteLLM proxies and local stand-ins for the Opami Protect API and the model (`compat/`, full results in [`compat/RESULTS.md`](https://github.com/opamiai/opami-protect-litellm/blob/main/compat/RESULTS.md)). Python 3.12 on macOS. The unit tests run in CI on Python 3.10 to 3.13; Python 3.14 is not tested. LiteLLM versions other than the four below were not tested.
 
-| LiteLLM | Chat completions | Responses API |
-|---|---|---|
-| 1.112.9 | 10 of 10 checks pass | 13 of 13 checks pass |
-| 1.113.7 | 10 of 10 | 13 of 13 |
-| 1.114.1 | 10 of 10 | 13 of 13 |
-| 1.114.2 | 10 of 10 | 13 of 13 |
+| LiteLLM | Chat completions | Responses API | MCP tool calls | Monitor mode |
+|---|---|---|---|---|
+| 1.112.9 | 10 of 10 | 13 of 13 | 5 of 5 | 5 of 5 |
+| 1.113.7 | 10 of 10 | 13 of 13 | 5 of 5 | 5 of 5 |
+| 1.114.1 | 10 of 10 | 13 of 13 | 5 of 5 | 5 of 5 |
+| 1.114.2 | 10 of 10 | 13 of 13 | 5 of 5 | 5 of 5 |
 
-All checks pass on all four versions.
+All checks pass on all four versions. The MCP checks use LiteLLM's REST route for tool calls (`/mcp-rest/tools/call`), not the `/mcp` transport.
 
 ## Responses API
 

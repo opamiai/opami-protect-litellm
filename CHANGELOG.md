@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 - 2026-12-19
+
+- MCP traffic: with `pre_mcp_call` and `post_mcp_call` in `mode`, labels in the arguments of an MCP tool call are put back to the real values before the tool, and the result of the tool is masked before it goes to the model, with the conversation's table when the call names its session. A call that cannot be tied to a conversation gets a table for that call only.
+- Monitor mode (`OPAMI_MODE=monitor`): detects and counts, sends the original text on, restores nothing. `OPAMI_MONITOR_ON_ERROR=allow|block` sets what happens when Opami Protect fails.
+- Counters in both modes: per UTC day, key, model and direction, numbers only, kept 100 days in the store.
+- `python -m opami_guardrail report` and the `opami-protect-report` command: a plain text, HTML or JSON report from the counters in Redis.
+- The caller is now identified by the value of its key, not by the name of the field it sits in, so the same key is the same caller on chat, on the Responses API and on an MCP call.
+
 ## 0.1.0 - 2026-12-19
 
 First release.

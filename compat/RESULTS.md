@@ -27,9 +27,19 @@ The proxy ran with `OPAMI_ATTACHMENTS=block`. The provider type is `openai/`, so
 | responses | previous_response_id, second turn: masked, restored, only new text sent | PASS | PASS | PASS | PASS |
 | responses | previous_response_id with litellm_session_id: labels stay distinct | PASS | PASS | PASS | PASS |
 | responses | previous_response_id after a streamed first turn: labels stay distinct | PASS | PASS | PASS | PASS |
+| mcp | arguments restored before the tool, result masked before the model | PASS | PASS | PASS | PASS |
+| mcp | structured content of the result is masked too | PASS | PASS | PASS | PASS |
+| mcp | a call with no session gets a table of its own and nothing is restored | PASS | PASS | PASS | PASS |
+| mcp | another key with the same session id restores nothing | PASS | PASS | PASS | PASS |
+| mcp | API down: the tool result is blocked | PASS | PASS | PASS | PASS |
 | chat | API down: request fails closed | PASS | PASS | PASS | PASS |
 | responses | API down: request fails closed | PASS | PASS | PASS | PASS |
-| | **Passed** | 23/23 | 23/23 | 23/23 | 23/23 |
+| monitor | the original text goes on, nothing is masked | PASS | PASS | PASS | PASS |
+| monitor | streamed chat and Responses go on unchanged | PASS | PASS | PASS | PASS |
+| monitor | only new text is sent to the API, the answer is known history | PASS | PASS | PASS | PASS |
+| monitor | MCP arguments and result go on unchanged | PASS | PASS | PASS | PASS |
+| monitor | the API being down lets the request through (OPAMI_MONITOR_ON_ERROR=allow) | PASS | PASS | PASS | PASS |
+| | **Passed** | 33/33 | 33/33 | 33/33 | 33/33 |
 
 `route` is `chat` for `/v1/chat/completions` and `responses` for `/v1/responses`. The versions are 1.114.1 (tested first), the latest patch of the two minor versions before it (1.112.9, 1.113.7) and the latest release on PyPI (1.114.2).
 
@@ -44,10 +54,14 @@ The same code runs on all four versions. What it relies on:
 - **Stream logging.** Overriding the stream hook does not drop the applied-guardrails response header (checked on every version) and the plugin writes the guardrail's own log entry for the stream with `add_standard_logging_guardrail_information_to_request_data` (checked by calling it on 1.112.9 and 1.114.2; the guardrail's log entry in a database was not read).
 - **Responses ids.** `request_data['response'].id` is the response id at answer time. For a streamed answer the id is in the `response.created` event. The id the client holds is an encryption of it, different each time. `litellm.proxy.hooks.responses_id_security.decrypted_response_id` maps every encryption back (present in all four versions). Lifecycle hooks such as `async_pre_call_hook` are not called on a guardrail that implements `apply_guardrail`, so the plugin uses none.
 
+- **MCP.** `pre_mcp_call` and `post_mcp_call` guardrails are run by `ProxyLogging` in all four versions (the translation handler `proxy/mcp_server/guardrail_translation/handler.py` hands `apply_guardrail` the arguments as `texts` with `input_type` request, and the result as `texts` with `input_type` response). The guardrail's `supported_event_hooks` must list the MCP hooks, or LiteLLM does not call it. For a call the request data is a synthetic request with `mcp_tool_name`; the result phase gets the call's `model_call_details` (it holds `litellm_params`, where the session id and the key hash of the call are). The request and the result phase are tied to one call through the log object, not through a call id the plugin keeps. The harness calls the proxy's REST route `/mcp-rest/tools/call` against a small MCP server over streamable HTTP (`fake_mcp.py`).
+- **Monitor mode** is run as a second proxy start per version (`run.py --monitor`, `OPAMI_MODE=monitor`).
+
 ## Limits that remain
 
 - The streamed text of `/v1/messages` goes through `apply_guardrail`, not the streaming hook. Not tested here.
 - Only the `openai/` provider type was tested for `/v1/responses`. A provider that LiteLLM bridges to chat completions may give other response ids.
+- The `/mcp` transport (streamable HTTP and SSE clients) was not run: only the REST route. A session id on that transport is not tested.
 - Python: only 3.12 was run against LiteLLM. The unit tests run on 3.10 to 3.13 in CI.
 - Redis was not part of these runs. The Redis store keeps the same records, and the pointer from a response id to its memory is one more small record.
 - After a gateway restart in memory mode, or after the conversation's time limit, a `previous_response_id` finds nothing: labels start again at `[PERSON_1]` and the model may see one label for two people. Use Redis, or send `litellm_session_id`.
