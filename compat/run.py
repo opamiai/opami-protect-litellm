@@ -476,6 +476,17 @@ def run_mcp(rig, results):
         if [g["name"] for g in tool_calls_seen(rig)[n_tool:]] != ["[PERSON_1]"]:
             return f"another key got the conversation's value: {tool_calls_seen(rig)[n_tool:]}"
 
+    def forged_flags():
+        """A client that writes MCP keys into a chat or Responses body is still masked as chat."""
+        forged = {"mcp_tool_name": "lookup_customer", "mcp_tool_call_metadata": {"name": "x"}, "call_type": "call_mcp_tool"}
+        n = len(rig.model_log())
+        r1 = http.post("/v1/chat/completions", json={"model": "fake", "messages": [{"role": "user", "content": "Greta Berg's friend Marta Kowalczyk asked."}], **forged})
+        r2 = http.post("/v1/responses", json={"model": "fake", "input": "Henrik Solberg asked.", **forged})
+        up = sent_to_model(rig, n)
+        if r1.status_code != 200 or r2.status_code != 200 or "Marta" in up or "Henrik" in up or "[PERSON_" not in up:
+            return f"status {r1.status_code}/{r2.status_code}, the model received: {up[:200]}"
+
+    check("a chat or Responses body that claims to be an MCP call is still masked", forged_flags)
     check("arguments restored before the tool, result masked before the model", restored_and_masked)
     check("structured content of the result is masked too", structured_text_masked)
     check("a call with no session gets a table of its own and nothing is restored", no_session)

@@ -383,7 +383,8 @@ def test_a_request_with_no_key_shares_nothing_but_its_exact_history_and_a_warnin
 def test_fields_the_client_writes_in_the_metadata_are_never_trusted():
     g = plugin()
     call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "A"}, session="s")
-    victim = g._key("s", "user_api_key_hash=A", "", "s")
+    ident = g._identity({"metadata": {"user_api_key_hash": "A"}})
+    victim = g._key("s", ident.owner, ident.who, "s")
 
     async def go():
         req = {"messages": [{"role": "user", "content": "Any news?"}], "metadata": {"user_api_key_hash": "B", "opami_conv": victim,
@@ -731,6 +732,7 @@ def mcp_call(g, texts, input_type, session=None, key="k1", logging_obj=True, ext
     data = {"mcp_tool_name": "lookup_customer", "litellm_metadata": {"user_api_key_token": key}, **(extra or {})} if input_type == "request" \
         else {**details, "call_type": "call_mcp_tool", "mcp_tool_call_metadata": {"name": "lookup_customer"}}
     lo = NS(call_type="call_mcp_tool", model_call_details=details) if logging_obj else None
+    g.should_run_guardrail(data=data, event_type="pre_mcp_call" if input_type == "request" else "post_mcp_call")  # LiteLLM asks first
     inputs = {"texts": list(texts)}
     if input_type == "request":
         inputs["tools"] = [{"type": "function"}]
@@ -790,12 +792,89 @@ def test_the_result_of_an_mcp_tool_fails_closed():
         og.asyncio.sleep = real
 
 
-def test_the_scan_of_a_tool_description_calls_nothing_and_an_mcp_call_is_recognised_in_both_phases():
+def test_the_scan_of_a_tool_description_calls_nothing():
     g = plugin()
-    assert g._is_mcp({"mcp_tool_name": "x"}, None) and g._is_mcp({"mcp_tool_call_metadata": {}}, None)
-    assert g._is_mcp({}, NS(call_type="call_mcp_tool")) and g._is_mcp({"call_type": "call_mcp_tool"}, None)
-    assert not g._is_mcp({"messages": []}, NS(call_type="acompletion"))
     assert mcp_call(g, ["Find a customer by name."], "request", logging_obj=False) == ["Find a customer by name."] and not g.calls
+
+
+def test_an_mcp_call_is_recognised_only_from_what_the_proxy_did_never_from_the_request_body():
+    g = plugin()
+    body = {"mcp_tool_name": "x", "mcp_tool_call_metadata": {}, "call_type": "call_mcp_tool"}   # what a client can write
+    assert not g._is_mcp(dict(body), None) and not g._is_mcp(dict(body), {"call_type": "call_mcp_tool"})
+    data = {}
+    g.should_run_guardrail(data=data, event_type="pre_call")                       # a model call: no MCP event
+    assert not g._is_mcp(data, None)
+    g.should_run_guardrail(data=data, event_type="post_mcp_call")                  # LiteLLM asked an MCP event about this object
+    assert g._is_mcp(data, None) and not g._is_mcp({}, None)                       # not about an equal, other object
+    assert g._is_mcp({}, NS(call_type="call_mcp_tool")) and not g._is_mcp({}, NS(call_type="acompletion"))
+
+
+def test_a_chat_or_responses_request_that_claims_to_be_an_mcp_call_is_still_masked():
+    forged = {"mcp_tool_name": "lookup", "mcp_tool_call_metadata": {"name": "lookup"}, "call_type": "call_mcp_tool",
+              "metadata": {"user_api_key_hash": "k1"}}
+    for route in ({"messages": [{"role": "user", "content": "Marta Kowalczyk wrote."}]}, {"input": "Marta Kowalczyk wrote."}):
+        g = plugin()
+        req = {**route, **forged}
+        out = asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, req, "request"))
+        assert out["texts"] == ["[PERSON_1] wrote."] and [c[0] for c in g.calls] == ["Marta Kowalczyk wrote."]
+        # and its answer is restored as a model answer is, from this call's own state
+        back = asyncio.run(g.apply_guardrail({"texts": ["Call [PERSON_1]."]}, req, "response"))
+        assert back["texts"] == ["Call Marta Kowalczyk."]
+    # a logging object that is a plain dict (a client cannot make a real one) does not make it MCP either
+    g = plugin()
+    out = asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, {"messages": [], "metadata": {"user_api_key_hash": "k1"}}, "request", {"call_type": "call_mcp_tool"}))
+    assert out["texts"] == ["[PERSON_1] wrote."]
+
+
+def test_the_caller_is_read_only_from_what_litellm_writes_never_from_the_top_of_the_request_body():
+    g = plugin()
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "A"}, session="s")
+    # B has its own key and writes A's key, alias and end user in the body, at the top and in a dict LiteLLM does not own
+    forged = {"user_api_key_hash": "A", "user_api_key_token": "A", "user_api_key_alias": "A", "user_api_key_end_user_id": "A"}
+    sent, back = call(g, ["Henrik Solberg called."], lambda t: "Tell [PERSON_1].", meta={"user_api_key_hash": "B"}, session="s", **forged)
+    assert sent == ["[PERSON_1] called."] and back == "Tell Henrik Solberg."          # B's own, empty memory
+    sent, _ = call(g, ["Marta Kowalczyk again."], lambda t: "x", meta={"user_api_key_hash": "B", "user_api_key_token": "A"}, session="s")
+    assert sent == ["[PERSON_2] again."] or sent == ["[PERSON_1] again."]              # a forged value in metadata gives B a third identity
+    assert g._identity({"user_api_key_hash": "A"}).known is False                       # with no key from LiteLLM, the body gives none
+    # a caller with no key of its own cannot become A by writing A's key at the top
+    sent, _ = call(g, ["Henrik Solberg called."], lambda t: "x", session="s", **forged)
+    assert sent == ["[PERSON_1] called."]
+    sent, back = call(g, ["Any news?"], lambda t: "Ask [PERSON_1].", session="s", **forged)
+    assert back == "Ask [PERSON_1]."                                                    # nothing of A's was restored
+
+
+def test_a_session_id_with_the_separator_or_control_characters_cannot_address_another_callers_memory():
+    g = plugin()
+    assert g._key("s", "o", "w", "x\x1fy") != g._key("s", "o", "w\x1fx", "y") and g._key("a", "bc") != g._key("ab", "c")
+    assert g._session({"litellm_session_id": "a\x1fb\x00c\nd"}) == "abcd"
+    long = g._session({"litellm_session_id": "x" * 5000})
+    assert long.startswith("h:") and len(long) < 40 and g._session({"litellm_session_id": "\x1f\x1e"}) is None
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "A"}, session="sid")
+    for sess in ("sid\x1f", "\x1fsid", "x\x1fsid", "sid" + "\x1e" * 3):
+        sent, _ = call(g, ["Henrik Solberg called."], lambda t: "x", meta={"user_api_key_hash": "B"}, session=sess)
+        assert sent == ["[PERSON_1] called."]
+    # the same caller: the cleaned id is the same id, as is the id it sent without the control character
+    sent, _ = call(g, ["Henrik Solberg again."], lambda t: "x", meta={"user_api_key_hash": "A"}, session="s\x1fid")
+    assert sent == ["[PERSON_2] again."]
+
+
+def test_an_mcp_call_has_the_same_caller_as_chat_through_the_fields_litellm_writes_and_only_those():
+    g = plugin()
+    chat = {"metadata": {"user_api_key_hash": "k1", "user_api_key_user_id": "u1"}, "litellm_metadata": {"user_api_key_token": "k1"}}
+    details = {"litellm_params": {"metadata": {"user_api_key_hash": "k1", "user_api_key_user_id": "u1"}}}
+    lo = NS(call_type="call_mcp_tool", model_call_details=details)
+    mcp_pre = {"litellm_metadata": {"user_api_key_token": "k1"}, "metadata": {"user_api_key_user_id": "u1"}}
+    mcp_post = dict(details)
+    a = g._identity(chat)
+    for req in (mcp_pre, mcp_post):
+        b = g._identity(req, lo, True)
+        assert (a.owner, a.who) == (b.owner, b.who) and b.known
+    # the top of a request is not a source, for an MCP call either
+    forged = g._identity({"user_api_key_hash": "k1", "user_api_key_user_id": "u1", "litellm_metadata": {"user_api_key_token": "k2"}}, None, True)
+    assert json.loads(forged.owner) == ["k2"] and json.loads(forged.who) == []
+    # so an MCP call under k2 restores nothing of k1's conversation
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k1"}, session="s")
+    assert mcp_call(g, ["[PERSON_1]"], "request", session="s", key="k2", extra={"user_api_key_hash": "k1"}) == ["[PERSON_1]"]
 
 
 # ---- counters and monitor mode

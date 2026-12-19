@@ -158,6 +158,7 @@ class _Stream:
 
 STATS_DAYS = 100  # how long the daily counters are kept
 ROW_SEP = "\x1f"
+CONTROL_RX = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def new_tally():
@@ -331,6 +332,7 @@ SESSION_FIELDS = ("litellm_session_id", "session_id", "opami_conversation_id")
 STREAMED = {"output_text": "text", "function_call_arguments": "arguments", "reasoning_summary_text": "text",
             "reasoning_text": "text", "refusal": "refusal"}
 EVENT_RX = re.compile(r"response\.(\w+)\.(delta|done)")
+MCP_EVENTS = ("pre_mcp_call", "post_mcp_call")
 ENDS = ("response.completed", "response.incomplete", "response.failed")
 CALL_TTL, MAX_CALLS = 300, 10_000
 
@@ -341,8 +343,8 @@ _tally = contextvars.ContextVar("opami_tally", default=None)  # what the call be
 class _Ident:
     """Who is calling: the LiteLLM key (owner) and the end user, if the application names one."""
 
-    def __init__(self, owner, who, known):
-        self.owner, self.who, self.known = owner, who, known
+    def __init__(self, owner, who, known, label=""):
+        self.owner, self.who, self.known, self.label = owner, who, known, label
 
 
 class OpamiProtect(CustomGuardrail):
@@ -383,6 +385,7 @@ class OpamiProtect(CustomGuardrail):
         self.on_error = (kwargs.pop("monitor_on_error", None) or env("OPAMI_MONITOR_ON_ERROR") or "allow").lower()
         if self.on_error not in ("allow", "block"):
             raise ValueError("Opami Protect: OPAMI_MONITOR_ON_ERROR must be allow or block")
+        self.mcp_seen = OrderedDict()  # id of a request object LiteLLM asked an MCP event about -> (object, event, time)
         self.pending = OrderedDict()  # (LiteLLM call id, caller) -> what this call needs again when its answer comes
         self.anon = os.urandom(16).hex()  # keeps callers with no key apart from every other process's
         self.warned = False
@@ -404,43 +407,56 @@ class OpamiProtect(CustomGuardrail):
         return exc
 
     def _key(self, *parts):
-        return hmac.new(self.secret, "\x1f".join(parts).encode(), hashlib.sha256).hexdigest()[:40]
+        # every part is length-prefixed, so no part can run into the next one, whatever it contains
+        data = "\x1f".join(f"{len(p)}:{p}" for p in map(str, parts))
+        return hmac.new(self.secret, data.encode(), hashlib.sha256).hexdigest()[:40]
 
-    def _scopes(self, request_data, logging_obj=None, mcp=False):
-        """The dicts LiteLLM writes the caller and the session into. For an MCP call these are also the
-        details of the call's own log object, where the session of the request that made the call is."""
+    @staticmethod
+    def _clean(value, cap=256):
+        """An identifier from the caller or from LiteLLM, as a safe part of a key or a counter row: no control
+        character (the row separator is one), and not longer than `cap` (a longer one is replaced by its hash)."""
+        text = CONTROL_RX.sub("", str(value))
+        return text if len(text) <= cap else "h:" + hashlib.sha256(text.encode()).hexdigest()[:32]
+
+    def _scopes(self, request_data, logging_obj=None, mcp=False, client=False):
+        """The dicts to read from. The caller (key, end user) is read only from what LiteLLM writes after it has
+        authenticated the request: `metadata` and `litellm_metadata`, and for an MCP call the details of the
+        call's own log object. `client=True` adds the places a client writes into, which is where a session id is
+        found: it is only ever used together with the caller's key."""
         bases = [request_data]
-        details = getattr(logging_obj, "model_call_details", None)
+        details = getattr(logging_obj, "model_call_details", None)  # the log object is LiteLLM's own
         if mcp and isinstance(details, dict):
             bases.append(details)
-        out = []
+        out = [request_data] if client else []
         for base in bases:
-            out.append(base)
-            for name in ("metadata", "litellm_metadata", "litellm_params"):
+            for name in ("metadata", "litellm_metadata") + (("litellm_params",) if mcp else ()):
                 d = base.get(name)
                 if isinstance(d, dict):
                     out.append(d)
-                    if isinstance(d.get("metadata"), dict):
+                    if name == "litellm_params" and isinstance(d.get("metadata"), dict):
                         out.append(d["metadata"])
         return out
 
     def _identity(self, request_data, logging_obj=None, mcp=False):
         # Only the values count, not the names of the fields: the key of one caller is the same value on
-        # chat, on the Responses API and on an MCP call, whatever field it sits in.
+        # chat, on the Responses API and on an MCP call, whatever field it sits in. A value a client writes
+        # into a field LiteLLM does not overwrite only gives that client an identity of its own: the caller's
+        # real key is always in the set too.
         scopes = self._scopes(request_data, logging_obj, mcp)
-        pick = lambda names: "\x1e".join(sorted({str(d[n]) for d in scopes for n in names if d.get(n)}))
+        pick = lambda names: sorted({self._clean(d[n]) for d in scopes for n in names if d.get(n)})
         owner, who = pick(OWNER_FIELDS), pick(END_USER_FIELDS)
         if not owner:
             if not self.warned:
                 self.warned = True
                 log.warning("Opami Protect: no LiteLLM key was found on a request. Its conversation is kept apart "
                             "from every other process's, and a conversation is found only by its exact history.")
-            owner = "anon:" + self.anon
-        return _Ident(owner, who, not owner.startswith("anon:"))
+            return _Ident("anon:" + self.anon, json.dumps(who), False, "no-key")
+        return _Ident(json.dumps(owner), json.dumps(who), True, owner[0][:8])
 
     def _session(self, request_data, logging_obj=None, mcp=False):
-        scopes = self._scopes(request_data, logging_obj, mcp)
-        return next((str(d[n]) for n in SESSION_FIELDS for d in scopes if d.get(n)), None)
+        scopes = self._scopes(request_data, logging_obj, mcp, client=True)
+        found = next((self._clean(d[n]) for n in SESSION_FIELDS for d in scopes if d.get(n)), "")
+        return found or None
 
     def _tag(self, ident):
         return self._key("i", ident.owner, ident.who)
@@ -684,12 +700,28 @@ class OpamiProtect(CustomGuardrail):
 
     # -- the hook LiteLLM calls, before the model call and on the answer
 
-    @staticmethod
-    def _is_mcp(request_data, logging_obj):
-        """Whether LiteLLM is asking about an MCP tool call (its arguments, or its result)."""
-        kind = getattr(logging_obj, "call_type", None) or request_data.get("call_type")
-        return bool(request_data.get("mcp_tool_name") or "mcp_tool_call_metadata" in request_data
-                    or str(getattr(kind, "value", kind)) == "call_mcp_tool")
+    def should_run_guardrail(self, data, event_type):
+        """LiteLLM asks this before it runs a guardrail, naming the event. For an MCP event the plugin notes
+        which request object it was asked about: that is how it knows, later, that apply_guardrail is called for
+        a tool call. Nothing in the client's request body takes part in that."""
+        ok = getattr(super(), "should_run_guardrail", lambda **_: True)(data=data, event_type=event_type)
+        event = str(getattr(event_type, "value", event_type))
+        if event in MCP_EVENTS and isinstance(data, dict):
+            now = time.monotonic()
+            while self.mcp_seen and (now - next(iter(self.mcp_seen.values()))[2] > CALL_TTL or len(self.mcp_seen) >= MAX_CALLS):
+                self.mcp_seen.popitem(last=False)
+            self.mcp_seen[id(data)] = (data, event, now)  # holds the object, so its id cannot be reused meanwhile
+        return ok
+
+    def _is_mcp(self, request_data, logging_obj):
+        """Whether LiteLLM is asking about an MCP tool call (its arguments, or its result). Decided from what
+        the proxy did: the MCP event it asked should_run_guardrail about for this very request object, or the
+        call type of the log object LiteLLM made for the call. Never from keys of the request body, which a client writes."""
+        seen = self.mcp_seen.get(id(request_data))
+        if seen and seen[0] is request_data:
+            return True
+        kind = None if isinstance(logging_obj, dict) else getattr(logging_obj, "call_type", None)
+        return str(getattr(kind, "value", kind)) == "call_mcp_tool"
 
     async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
         mcp = self._is_mcp(request_data, logging_obj)
@@ -723,9 +755,8 @@ class OpamiProtect(CustomGuardrail):
             tally["requests"], tally["flagged"] = int(counted), int(counted and tally["detections"] > 0)
             scopes = self._scopes(request_data, logging_obj, mcp)
             ident = self._identity(request_data, logging_obj, mcp)
-            who = next((str(d[n]) for n in ALIAS_FIELDS for d in scopes if d.get(n)), None) or (
-                ident.owner.split("\x1e")[0][:8] if ident.known else "no-key")
-            model = str(next((d["model"] for d in scopes if d.get("model")), "unknown"))
+            who = next((self._clean(d[n], 64) for n in ALIAS_FIELDS for d in scopes if d.get(n)), None) or ident.label
+            model = self._clean(request_data.get("model") or "unknown", 100)
             row = ROW_SEP.join((who, model, "tool_result" if mcp else "request"))
             await self.store.stats_add(datetime.now(timezone.utc).strftime("%Y-%m-%d"), {row: tally})
         except Exception as e:
