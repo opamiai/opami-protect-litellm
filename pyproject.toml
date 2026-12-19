@@ -26,6 +26,9 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
 ]
 
+[project.scripts]
+opami-protect-report = "opami_guardrail:report_main"
+
 [project.optional-dependencies]
 redis = ["redis>=5"]
 litellm = ["litellm[proxy]>=1.112"]

@@ -67,8 +67,121 @@ Set these as environment variables on the gateway.
 | `OPAMI_MODEL` | `protect-v1` | The detection model. |
 | `OPAMI_BASE_URL` | `https://api-protect.opami.ai` | The API address. |
 | `OPAMI_CONCURRENCY` | `4` | Calls to the API this gateway process makes at the same time. |
-| `OPAMI_DEADLINE` | `100` | Seconds the calls to the API of one request may take, all together, retries included. Beyond it the request is refused. |
+| `OPAMI_DEADLINE` | `30` | Seconds the calls to the API of one request may take, all together, retries included. Beyond it the request is refused. |
+| `OPAMI_CONNECT_TIMEOUT` | `3` | Seconds to open a connection to the API. |
+| `OPAMI_BREAKER` | `on` | `on` stops calling the API for 30 seconds after 5 requests in a row could not reach it, then lets one request through to test it. `off` always tries. |
+| `OPAMI_ALLOW_MAX_SECONDS` | `300` | With `OPAMI_ON_ERROR=allow`: after the breaker has been open this long, requests are refused again until the API answers. |
+| `OPAMI_MCP_RESTORE` | `all` | Which MCP tools may receive real values in their arguments: `all`, `none`, or a comma list of `server/tool`, `server/*` and `*/tool`. See "MCP tool calls". |
+| `OPAMI_ON_ERROR` | `block` | What protect mode does when Opami cannot be reached. `block` refuses the request. `allow` sends it to the model **unmasked**. See "If Opami is unreachable". |
+| `OPAMI_MODE` | `protect` | `protect` masks and restores. `monitor` detects and counts, and sends the original text on. See "See what leaves first". |
+| `OPAMI_MONITOR_ON_ERROR` | `allow` | Monitor mode only: what to do when Opami Protect fails. `allow` lets the request through, `block` refuses it. |
 | `OPAMI_ATTACHMENTS` | `allow` | What to do with a request that carries a file or an image: `allow` lets it through unchanged, `block` refuses the request. See Limits. |
+
+## See what leaves first (monitor mode)
+
+If you are not ready to mask, first look at what private data goes through your gateway. In monitor mode the plugin asks Opami Protect about each new text as in protect mode, counts what it finds, and sends the **original** text on. It masks nothing and restores nothing.
+
+```shell
+export OPAMI_MODE=monitor
+export OPAMI_REDIS_URL=redis://redis:6379/0   # the counters are read from Redis
+```
+
+- **What it keeps.** No label table, no model answer, no list of labels shown. It keeps, for the conversation, the fingerprint of each text it has already sent for detection (an HMAC keyed with your Opami API key: it holds no text, and only someone with that key could confirm a guess; it also shows how many messages a conversation has), so a history that is sent again each turn is not sent to Opami again, and not counted twice. MCP results are checked and counted, and nothing of them is kept. So monitor mode stores less than protect mode. What monitor mode wrote is never read in protect mode: switching a running conversation to protect mode starts it again.
+- **If Opami Protect fails**, monitor mode lets the request through by default (`OPAMI_MONITOR_ON_ERROR=allow`): monitoring must not take a gateway down. Set `OPAMI_MONITOR_ON_ERROR=block` if you want the request refused instead. The report counts both. `OPAMI_ON_ERROR` is not used in monitor mode.
+- **Files and images** are not refused in monitor mode, whatever `OPAMI_ATTACHMENTS` says.
+- **The counters** exist in both modes. What is stored, exactly: per UTC day, one row for each combination of key, model and direction (`request`, `tool_result`), with whole numbers: requests checked, requests with private data, details found per type of private data (the type names of the API, such as `contact.email`), characters sent to Opami Protect, characters of private data found, requests refused, errors let through, requests sent on unmasked. The row names are the key's alias (a name you gave the key in LiteLLM) or the first 8 characters of its hash, and the model name as LiteLLM knows it (`other` when LiteLLM's model names can be read and it is not one of them, `mcp` for tool results). No text, no value, no sample. At most 500 rows a day per gateway process; the rest are counted in one row `other`. They are kept for 100 days.
+- **Where they are written.** Each gateway process adds the numbers up in memory and writes them to Redis every few seconds in the background (one hash per day, `HINCRBY` per number, with an expiry), so no request waits for Redis. A write that fails or takes more than 3 seconds is dropped, with one warning a minute at most, and a last write is tried when the gateway stops. The row names are encrypted in Redis. Without Redis the counters stay inside the gateway process.
+- **The report** is read from Redis:
+
+  ```shell
+  python -m opami_guardrail report --days 7                       # text, to the screen
+  python -m opami_guardrail report --days 7 --format html --out weekly.html
+  opami-protect-report --days 7 --format json                      # the same command, installed with the package
+  ```
+
+  It needs `OPAMI_REDIS_URL` and `OPAMI_API_KEY` set to the values of the gateway. Without Redis the counters live inside the running gateway process, LiteLLM gives a guardrail no clean way to serve a route, and no report can be made from them: monitor reports need Redis.
+
+A cron line for a weekly report on Monday morning:
+
+```shell
+0 7 * * 1  OPAMI_REDIS_URL=redis://redis:6379/0 OPAMI_API_KEY=... python -m opami_guardrail report --days 7 --out /var/reports/opami-$(date +\%F).txt
+```
+
+A sample, made from invented counters:
+
+```text
+Opami Protect report: 2026-12-13 to 2026-12-19 (7 days)
+
+Requests checked:                 3,970
+Requests with private data:       972 (24.5%), +11.1 points against the period before (13.4%)
+Private details found:            2,716, +145% on the period before (1,110)
+Sent for detection:               4,490,000 characters
+Requests refused:                 2
+Errors let through (monitor):     0
+Sent on unmasked, Opami down:     0
+
+Most common types of private data
+     1,606  person.name.full
+       812  contact.email
+       164  contact.phone
+       134  finance.iban
+
+By key
+                                requests  with data   share   details
+  sales-bot                        1,560        782   50.1%     2,451
+  support                          2,410        190    7.9%       265
+
+By model
+                                requests  with data   share   details
+  gpt-4o                           1,180        402   34.1%     1,311
+  mcp                                380        380  100.0%     1,140
+  gpt-4o-mini                      2,410        190    7.9%       265
+
+By direction
+                                requests  with data   share   details
+  request                          3,590        592   16.5%     1,576
+  tool_result                        380        380  100.0%     1,140
+
+What masking would have changed
+  Masking would send no more text than this report: the 4,490,000 characters were already sent to Opami Protect for detection. It would have kept 41,100 characters of private data (2,716 details) away from the models.
+```
+
+## MCP tool calls
+
+**Read this first.** Restoring the arguments of a tool call means **the tool receives real personal data**. The model writes the arguments with labels (`[PERSON_1]`), and the plugin puts the real values back before the tool runs. A model that has been manipulated by text in a document, a web page or a tool result can ask for a tool to be called with labels, and the plugin will then hand the real values to that tool. Limit restoring to tools you trust and could give that data to anyway. `OPAMI_MCP_RESTORE` is the server-side control:
+
+| `OPAMI_MCP_RESTORE` | What it does |
+|---|---|
+| `all` (default) | Every MCP tool may receive real values in its arguments. |
+| `none` | No tool does: labels stay in the arguments as they are. Results are still masked. |
+| `crm/lookup_customer,wiki/*,*/search` | Only what is listed. `server/tool` is one tool of one server, `server/*` is a whole server, `*/tool` is a tool of that name on any server. No other form is accepted, and a bad entry stops the gateway at start. |
+
+The tool and the server are taken from LiteLLM's own record of the call it is about to run, never from the request body, and the match is exact on both names (`a_b/c` and `a/b_c` are different tools). If LiteLLM's record cannot be found, nothing is restored.
+
+Even then, only labels that were shown to the model somewhere in this conversation are restored (chat restores the labels shown in the request it answers; the tool call can come in a later request). A label that is in the table but was never shown, or that only appears as literal text in a tool result, stays as it is.
+
+LiteLLM can proxy MCP servers and run guardrails on that traffic. Add the two MCP modes:
+
+```yaml
+guardrails:
+  - guardrail_name: "opami-protect"
+    litellm_params:
+      guardrail: opami_guardrail.OpamiProtect
+      mode: [pre_call, post_call, pre_mcp_call, post_mcp_call]
+      api_key: os.environ/OPAMI_API_KEY
+      default_on: true
+```
+
+- **Before the tool (`pre_mcp_call`):** see above. Nothing is sent to Opami Protect for this.
+- **After the tool (`post_mcp_call`):** every text block of the result, and every string in its structured content, is masked with the conversation's table before it goes back to the model. This is new text and is billed once. If Opami Protect cannot be reached the result is withheld and the call fails. The tool has already run by then: only its result is held back.
+- **How the plugin knows a call is an MCP call:** from what LiteLLM does, never from the request body. LiteLLM asks the guardrail whether to run for the `pre_mcp_call` or `post_mcp_call` event, naming the request object, and the plugin notes that object. A chat or Responses body that carries `mcp_tool_name`, `call_type` or similar keys is masked like any chat request.
+- **Which conversation:** an MCP call carries no conversation of its own. The plugin ties it to a conversation by the session id the call names (`litellm_session_id`, the same value you send on the chat requests), under the same LiteLLM key and end user. The key and the end user are read from the fields LiteLLM writes, on both paths. If the call finds no such conversation, it belongs to none.
+- **A call that belongs to no conversation** (no session id, an unknown key, an end user that differs from the chat's): the result is masked with a table that lives for that call only, and its labels get a namespace of their own (`[PERSON_c9f2_1]`). Such a label is never restored to anyone's value, in an answer or in a tool call. Nothing is restored in the arguments. Send the session id on the MCP call to get one table for the chat and the tools.
+- **If LiteLLM changes inside:** at start the plugin checks the hooks it needs and logs one ERROR line when one is missing, and in protect mode it then refuses MCP results. A result that looks like an MCP result but cannot be tied to a call is refused, never passed on untouched.
+- **Checked** through the proxy's REST route for tool calls (`/mcp-rest/tools/call`), with `litellm_session_id` in the body, on the four LiteLLM versions below. The `/mcp` transport runs the same LiteLLM hooks; we did not run the session id through it.
+- **LiteLLM versions:** all four tested versions run `pre_mcp_call` and `post_mcp_call` guardrails. On a LiteLLM that does not, the plugin logs a warning at start and MCP traffic is not covered.
+- **Text resources in a result:** LiteLLM gives a guardrail only the plain text blocks, so the text of an embedded resource is masked through the hook LiteLLM calls with the whole result, as any result text is. If that fails (the API is down, say) the block is replaced by a short text: it never goes on unmasked. Links to resources (the tool names a URI only) carry no text to mask.
+- **Images, audio, files and binary resources in a result:** LiteLLM gives a guardrail only the text of a result. With `OPAMI_ATTACHMENTS=block` the plugin replaces such a block with a short text (through the hook LiteLLM calls with the result's content); with `allow` it goes on. The descriptions and schemas of MCP tools are passed as they are. Strings of 1 or 2 characters in a result are not masked. A result whose structured content has a key or a number that a masking rule matches is refused by LiteLLM. `during_mcp_call` is not used.
 
 ## Conversations
 
@@ -85,12 +198,35 @@ In memory, each worker has its own labels, so a conversation that moves between 
 
 What Redis receives is encrypted with AES-256-GCM, with a key derived from your Opami API key. Key names are fingerprints. Redis holds no name, no value and no readable text. All workers must use the same Opami API key.
 
+## If Opami is unreachable
+
+By default (`OPAMI_ON_ERROR=block`) a request is refused when Opami Protect cannot be reached, and nothing reaches the model. A request waits at most `OPAMI_DEADLINE` seconds (30 by default; it was 100 in 0.1.0, set `OPAMI_DEADLINE=100` for the old value) and a connection that cannot be opened fails after `OPAMI_CONNECT_TIMEOUT` seconds (3).
+
+**What "could not reach" means.** A connection that cannot be opened, or a 5xx answer, counts only when a second, content-free request confirms that the API itself is down: `GET /readyz` on the API, with no key and a 2-second timeout, its answer kept for 5 seconds so it cannot be used to hammer the API. If that request is answered, the failure belongs to that request's own content (a record that makes the API fail, for example): the request is refused, also with `OPAMI_ON_ERROR=allow`, and the breaker does not move. A read timeout, a 429 and every 4xx say nothing about reachability and never count. A hung API that accepts the connection and never answers is a read timeout: every request waits up to `OPAMI_DEADLINE` and is refused, and `allow` does not apply.
+
+**Circuit breaker.** After 5 requests in a row that could not reach the API (as defined above, once per request, not once per retry), the gateway stops calling it for 30 seconds and refuses at once, then lets one request through as a probe. Only that probe's own 2xx answer closes the breaker. A probe that gets a 429 stays the probe and is refused, not let through; a probe that gets a 4xx gives its slot up and changes nothing else. The breaker is one per gateway process. `OPAMI_BREAKER=off` turns it off, and is refused together with `OPAMI_ON_ERROR=allow`, because the breaker is what times the outage that `OPAMI_ALLOW_MAX_SECONDS` limits.
+
+`OPAMI_ON_ERROR=allow` is an explicit choice for gateways where availability matters more than protection. **With `allow`, personal data reaches the model for every request that arrives while Opami cannot be reached.** Use `block` for regulated data.
+
+- `allow` applies only when the API itself could not be reached: a connection that cannot be opened or a 5xx, confirmed by the health request, or the breaker open for that. These always refuse, also with `allow`: waiting for a free slot of this gateway (`OPAMI_CONCURRENCY`), a 429 (rate or concurrency limit, with or without a Retry-After), a read timeout, a bad key (401), no credit (402), a refused key (403), a payload the API will not take (413, 422), a malformed answer, and `OPAMI_ATTACHMENTS=block`. A 5xx that the health request does not confirm refuses too. So a tenant that floods the gateway, or sends content that makes the API fail, cannot make other tenants' requests go unmasked, and an expired key does not switch protection off without anyone noticing.
+- **A bound on the outage.** When the breaker has been open for more than `OPAMI_ALLOW_MAX_SECONDS` (300 by default) without a success in between, `allow` stops: requests are refused again until a probe succeeds, with one ERROR line in the log.
+- The gateway logs one WARNING line per affected request with its LiteLLM call id and no text, and counts it as `failed_open` in the counters (the report shows it as "Sent on unmasked, Opami down").
+- Nothing is restored in the answer of such a request, and its text is not remembered as masked: the next request masks it as new text, also when the application sends it again in the history.
+- It is set on the server only. A request cannot switch it on with its metadata.
+- In monitor mode `OPAMI_MONITOR_ON_ERROR` decides, as before, and `OPAMI_ON_ERROR` is not used.
+
 ## What it does when something goes wrong
 
-- **Opami Protect cannot be reached, or answers with an error:** the request is refused. Nothing reaches the model.
-- **The calls to Opami Protect for one request take longer than `OPAMI_DEADLINE`** (a slow API, many retries, a long queue): the request is refused.
+- **Opami Protect cannot be reached, or answers with an error:** the request is refused, and nothing reaches the model. The one exception is `OPAMI_ON_ERROR=allow`: see "If Opami is unreachable".
+- **The calls to Opami Protect for one request take longer than `OPAMI_DEADLINE`** (a slow API, many retries, a long queue): the request is refused, or sent unmasked if you chose `OPAMI_ON_ERROR=allow`.
 - **The gateway restarts, or a conversation is idle past its limit (memory mode):** its labels are gone. The next request starts again from `[PERSON_1]`, and its text counts as new.
 - **The model changes or invents a label** (for example `[PERSON_9]` when there is none): that label stays in the answer as it is.
+
+## Upgrading from 0.1.0
+
+0.2.0 changes how conversations are keyed and who is taken to be the caller, so **conversations stored by 0.1.0 are not found by 0.2.0**. Nothing leaks: they are simply ignored and expire by `OPAMI_CONVERSATION_TTL`. Running conversations start again from `[PERSON_1]` and their whole history is sent to Opami Protect and billed once more. For a conversation that continues with `previous_response_id`, the provider still holds the old labels while the plugin starts a new table, so a new person can get `[PERSON_1]` again in it. Upgrade when the gateway is idle, or wait for the TTL.
+
+Other changes to know: the default `OPAMI_DEADLINE` is 30 seconds (it was 100; set `OPAMI_DEADLINE=100` for the old value), the Redis lock timeout follows it (60 seconds, it was 130), the counters are on by default and write `opami:stats:*` keys to Redis, and the plugin now lists the MCP events among the events it supports.
 
 ## Limits
 
@@ -107,20 +243,22 @@ What Redis receives is encrypted with AES-256-GCM, with a key derived from your 
 - A first name that matches one full name inside a conversation takes that name's label, also for a different person with the same first name.
 - When a conversation without a session id is edited and resent, the part that matches an earlier call continues that call's labels and the rest starts a copy: the two branches never share labels added after the split. The copy is cut back to what the plugin knew at that call, which is exact when the label table only grows.
 - On chat completions and the Responses API the plugin takes over the streaming of the answer from LiteLLM's guardrail layer. The applied-guardrails header and the guardrail entry in LiteLLM's logs are kept. Streams of other routes (for example `/v1/messages`) go through LiteLLM's own handling, which is not covered by the checks.
+- Images, audio and files in an MCP tool result are handled by `OPAMI_ATTACHMENTS` (block replaces them with a short text, allow passes them), not masked.
+- Counters are written in the background, every few seconds. A gateway that is killed can lose the last few seconds of them.
 - A known spelling is found again by exact case and whole words, and only when it has 4 or more characters.
 
 ## Compatibility
 
-Tested with real LiteLLM proxies and local stand-ins for the Opami Protect API and the model (`compat/`, full results in [`compat/RESULTS.md`](https://github.com/opamiai/opami-protect-litellm/blob/main/compat/RESULTS.md)). Python 3.12 on macOS. The unit tests run in CI on Python 3.10 to 3.13; Python 3.14 is not tested. LiteLLM versions other than the four below were not tested.
+Tested with real LiteLLM proxies, a real Redis and local stand-ins for the Opami Protect API, the model and an MCP server (`compat/`, full results in [`compat/RESULTS.md`](https://github.com/opamiai/opami-protect-litellm/blob/main/compat/RESULTS.md)). Python 3.12 on macOS. The unit tests run in CI on Python 3.10 to 3.13; Python 3.14 is not tested. LiteLLM versions other than the four below were not tested.
 
-| LiteLLM | Chat completions | Responses API |
-|---|---|---|
-| 1.112.9 | 10 of 10 checks pass | 13 of 13 checks pass |
-| 1.113.7 | 10 of 10 | 13 of 13 |
-| 1.114.1 | 10 of 10 | 13 of 13 |
-| 1.114.2 | 10 of 10 | 13 of 13 |
+| LiteLLM | Chat completions | Responses API | MCP tool calls | Counters and report (Redis) | Monitor mode |
+|---|---|---|---|---|---|
+| 1.112.9 | 10 of 10 | 13 of 13 | 9 of 9 | 1 of 1 | 5 of 5 |
+| 1.113.7 | 10 of 10 | 13 of 13 | 9 of 9 | 1 of 1 | 5 of 5 |
+| 1.114.1 | 10 of 10 | 13 of 13 | 9 of 9 | 1 of 1 | 5 of 5 |
+| 1.114.2 | 10 of 10 | 13 of 13 | 9 of 9 | 1 of 1 | 5 of 5 |
 
-All checks pass on all four versions.
+All checks pass on all four versions. The MCP checks use LiteLLM's REST route for tool calls (`/mcp-rest/tools/call`), not the `/mcp` transport.
 
 ## Responses API
 
@@ -136,6 +274,6 @@ The plugin also works on LiteLLM's `/v1/responses` route. What we measured:
 python test_opami_guardrail.py
 ```
 
-runs the checks of the plugin against a stand-in for the API. They need no network. The label rules themselves are part of the Opami Protect API and are tested there.
+runs the checks of the plugin against a stand-in for the API. The tests are plain functions run by that script (there is no pytest in this repository). They need no network. The label rules themselves are part of the Opami Protect API and are tested there.
 
 To run the checks against a real LiteLLM proxy, install one version of LiteLLM in a virtual environment and run `compat/run.py` with its Python. See `compat/RESULTS.md`.

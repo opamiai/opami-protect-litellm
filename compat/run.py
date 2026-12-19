@@ -11,7 +11,9 @@ started by process id. No real API and no key is used.
 """
 import argparse
 import json
+import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -28,10 +30,20 @@ TOOL_CHAT = [{"type": "function", "function": {"name": "send_note", "parameters"
 TOOL_RESP = [{"type": "function", "name": "send_note", "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "note": {"type": "string"}}}}]
 
 
+def free_ports(n):
+    """n different free ports: all are held open until every one is chosen, so the system cannot give the same one twice."""
+    socks = [socket.socket() for _ in range(n)]
+    try:
+        for s in socks:
+            s.bind(("127.0.0.1", 0))
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    return free_ports(1)[0]
 
 
 def wait_for(url, procs, seconds=120):
@@ -50,10 +62,13 @@ def wait_for(url, procs, seconds=120):
 
 
 class Rig:
-    def __init__(self):
+    def __init__(self, mode="protect"):
+        self.mode = mode
         self.procs = []
         self.tmp = tempfile.TemporaryDirectory()
-        self.protect_port, self.model_port, self.proxy_port = free_port(), free_port(), free_port()
+        self.protect_port, self.model_port, self.proxy_port, self.mcp_port, self.redis_port = free_ports(5)
+        self.redis_url = None
+        self.mcp_log = Path(self.tmp.name) / "mcp_calls.jsonl"
         self.protect_url = f"http://127.0.0.1:{self.protect_port}"
         self.model_url = f"http://127.0.0.1:{self.model_port}"
         self.proxy_url = f"http://127.0.0.1:{self.proxy_port}"
@@ -68,13 +83,28 @@ class Rig:
         py = sys.executable
         self.protect = subprocess.Popen([py, str(HERE / "fake_protect.py"), "--port", str(self.protect_port)])
         model = subprocess.Popen([py, str(HERE / "fake_model.py"), "--port", str(self.model_port)])
-        self.procs += [self.protect, model]
+        mcp = subprocess.Popen([py, str(HERE / "fake_mcp.py"), "--port", str(self.mcp_port)],
+                               env={**os.environ, "FAKE_MCP_LOG": str(self.mcp_log)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs += [self.protect, model, mcp]
+        if shutil.which("redis-server"):  # a real Redis for the conversations and the counters
+            port = self.redis_port
+            self.procs.append(subprocess.Popen([shutil.which("redis-server"), "--port", str(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no"],
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            self.redis_url = f"redis://127.0.0.1:{port}/0"
+            end = time.time() + 20
+            while time.time() < end:
+                try:
+                    socket.create_connection(("127.0.0.1", port), 1).close()
+                    break
+                except OSError:
+                    time.sleep(0.2)
         wait_for(self.protect_url + "/_log", self.procs)
         wait_for(self.model_url + "/_log", self.procs)
+        wait_for(f"http://127.0.0.1:{self.mcp_port}/mcp", self.procs)
         # the documented install: the plugin file sits next to the config
         cfg = Path(self.tmp.name)
         (cfg / "opami_guardrail.py").symlink_to(ROOT / "opami_guardrail.py")
-        (cfg / "compat_auth.py").write_text(f"""from litellm.proxy._types import UserAPIKeyAuth
+        (cfg / "compat_auth.py").write_text(f"""from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 
 KEYS = {{{", ".join(f'"{v}": "hash-{k}"' for k, v in self.keys.items())}}}
 
@@ -83,7 +113,7 @@ async def user_api_key_auth(request, api_key):
     token = api_key.removeprefix("Bearer ")
     if token not in KEYS:
         raise Exception("unknown key")
-    return UserAPIKeyAuth(api_key=KEYS[token], user_id="user-" + KEYS[token])
+    return UserAPIKeyAuth(api_key=KEYS[token], user_id="user-" + KEYS[token], user_role=LitellmUserRoles.PROXY_ADMIN)
 """)
         (cfg / "config.yaml").write_text(f"""general_settings:
   custom_auth: compat_auth.user_api_key_auth
@@ -95,16 +125,21 @@ model_list:
       api_base: {self.model_url}/v1
       api_key: not-a-key
 
+mcp_servers:
+  crm:
+    url: "http://127.0.0.1:{self.mcp_port}/mcp"
+    transport: "http"
+
 guardrails:
   - guardrail_name: "opami-protect"
     litellm_params:
       guardrail: opami_guardrail.OpamiProtect
-      mode: [pre_call, post_call]
+      mode: [pre_call, post_call, pre_mcp_call, post_mcp_call]
       api_key: os.environ/OPAMI_API_KEY
       default_on: true
 """)
         env = {"PATH": str(Path(py).parent) + ":/usr/bin:/bin", "HOME": self.tmp.name, "OPAMI_API_KEY": "opk_test_key_000",
-               "OPAMI_BASE_URL": self.protect_url, "OPAMI_ATTACHMENTS": "block", "LITELLM_MODE": "PRODUCTION", "LITELLM_MASTER_KEY": self.master,
+               "OPAMI_BASE_URL": self.protect_url, "OPAMI_ATTACHMENTS": "block", "OPAMI_MODE": self.mode, **({"OPAMI_REDIS_URL": self.redis_url} if self.redis_url else {}), "LITELLM_MODE": "PRODUCTION", "LITELLM_MASTER_KEY": self.master,
                "LITELLM_LOG": "ERROR", "DISABLE_SCHEMA_UPDATE": "true"}
         proxy = subprocess.Popen([str(Path(py).parent / "litellm"), "--config", str(cfg / "config.yaml"), "--host", "127.0.0.1",
                                   "--port", str(self.proxy_port)], env=env, cwd=self.tmp.name,
@@ -250,12 +285,12 @@ def run_route(rig, route, results):
             return f"the final arguments event: {done[0][:200]!r}"
 
     def second_turn():
-        first = "Marta Kowalczyk asked for a refund."
+        first = f"Marta Kowalczyk asked for a refund ({route})."
         r1 = http.post(url, json=body(first))
         if r1.status_code != 200:
             return f"status {r1.status_code}"
         a1 = text_in_chat(r1.json()) if chat else text_in_resp(r1.json())
-        new = "Henrik Solberg will call back."
+        new = f"Henrik Solberg will call back ({route})."
         history = [{"role": "user", "content": first}, {"role": "assistant", "content": a1}, {"role": "user", "content": new}]
         n_model, n_protect = len(rig.model_log()), len(rig.protect_log())
         payload = {"model": "fake", "messages": history} if chat else {"model": "fake", "input": history}
@@ -393,9 +428,244 @@ def run_route(rig, route, results):
 KNOWN_LIMITS = set()
 
 
+def mcp_call(rig, http, args, session=None, name="lookup_customer"):
+    body = {"server_id": "crm", "name": name, "arguments": args}
+    if session:
+        body["litellm_session_id"] = session
+    return http.post("/mcp-rest/tools/call", json=body)
+
+
+def tool_text(r):
+    return " ".join(c.get("text", "") for c in (r.json().get("content") or []))
+
+
+def tool_calls_seen(rig):
+    return [json.loads(line) for line in rig.mcp_log.read_text().splitlines()] if rig.mcp_log.exists() else []
+
+
+def run_mcp(rig, results):
+    """MCP tool calls through the proxy's REST route (the same guardrail hooks as the /mcp transport)."""
+    http = httpx.Client(base_url=rig.proxy_url, timeout=60, headers={"Authorization": f"Bearer {rig.key}"})
+
+    def check(name, fn):
+        try:
+            why = fn()
+        except Exception as e:
+            why = f"{type(e).__name__}: {e}"
+        results.append({"route": "mcp", "check": name, "ok": why is None, "note": why or ""})
+        print(f"{'PASS' if why is None else 'FAIL'} [mcp] {name}" + (f": {why}" if why else ""), flush=True)
+
+    session = "mcp-conv-1"
+
+    def restored_and_masked():
+        chat = http.post("/v1/chat/completions", json={"model": "fake", "litellm_session_id": session,
+                                                       "messages": [{"role": "user", "content": "Marta Kowalczyk asked about her account."}]})
+        if chat.status_code != 200:
+            return f"chat status {chat.status_code}"
+        n_tool, n_protect = len(tool_calls_seen(rig)), len(rig.protect_log())
+        r = mcp_call(rig, http, {"name": "[PERSON_1]", "city": "Lisbon"}, session)
+        if r.status_code != 200:
+            return f"status {r.status_code}: {r.text[:200]}"
+        got = tool_calls_seen(rig)[n_tool:]
+        if [g["name"] for g in got] != ["Marta Kowalczyk"]:
+            return f"the tool received {got}"
+        text = tool_text(r)
+        if "Henrik" in text or "marta@example.com" in text or "Marta" in text:
+            return f"the model would receive: {text[:200]}"
+        if "[PERSON_1]" not in text or "[PERSON_2]" not in text or "[EMAIL_1]" not in text:
+            return f"labels of the conversation are missing: {text[:200]}"
+        sent = [c["text"] for c in rig.protect_log()[n_protect:]]
+        if any("[PERSON_1]" in t for t in sent) or not any("Henrik Solberg" in t for t in sent):
+            return f"the API received {[t[:60] for t in sent]}"
+
+    def structured_text_masked():
+        r = mcp_call(rig, http, {"name": "[PERSON_1]"}, session)
+        body = json.dumps(r.json())
+        if "Henrik" in body or "marta@example.com" in body:
+            return "a value reached the model side in structured content"
+
+    def no_session():
+        n_tool = len(tool_calls_seen(rig))
+        r = mcp_call(rig, http, {"name": "[PERSON_1]"})
+        if r.status_code != 200 or [g["name"] for g in tool_calls_seen(rig)[n_tool:]] != ["[PERSON_1]"]:
+            return f"the tool received {tool_calls_seen(rig)[n_tool:]}"
+        text = tool_text(r)
+        if "Henrik" in text or "marta@example.com" in text or "[PERSON_c" not in text or "[PERSON_1]" in text:
+            return f"result: {text[:200]}"
+
+    def other_key():
+        other = httpx.Client(base_url=rig.proxy_url, timeout=60, headers={"Authorization": f"Bearer {rig.keys['b']}"})
+        n_tool = len(tool_calls_seen(rig))
+        mcp_call(rig, other, {"name": "[PERSON_1]"}, session)
+        if [g["name"] for g in tool_calls_seen(rig)[n_tool:]] != ["[PERSON_1]"]:
+            return f"another key got the conversation's value: {tool_calls_seen(rig)[n_tool:]}"
+
+    def forged_flags():
+        """A client that writes MCP keys into a chat or Responses body is still masked as chat."""
+        forged = {"mcp_tool_name": "lookup_customer", "mcp_tool_call_metadata": {"name": "x"}, "call_type": "call_mcp_tool"}
+        n = len(rig.model_log())
+        r1 = http.post("/v1/chat/completions", json={"model": "fake", "messages": [{"role": "user", "content": "Greta Berg's friend Marta Kowalczyk asked."}], **forged})
+        r2 = http.post("/v1/responses", json={"model": "fake", "input": "Henrik Solberg asked.", **forged})
+        up = sent_to_model(rig, n)
+        if r1.status_code != 200 or r2.status_code != 200 or "Marta" in up or "Henrik" in up or "[PERSON_" not in up:
+            return f"status {r1.status_code}/{r2.status_code}, the model received: {up[:200]}"
+
+    def image_in_result():
+        r = mcp_call(rig, http, {}, session, name="get_chart")
+        kinds = [c.get("type") for c in (r.json().get("content") or [])]
+        if r.status_code != 200 or "image" in kinds:
+            return f"status {r.status_code}, the model would receive blocks of type {kinds}"
+
+    def hidden_label_stays():
+        """A label of the table that was never shown is not restored in a tool call."""
+        n_tool = len(tool_calls_seen(rig))
+        mcp_call(rig, http, {"name": "[PERSON_9]"}, session)
+        if [g["name"] for g in tool_calls_seen(rig)[n_tool:]] != ["[PERSON_9]"]:
+            return f"the tool received {tool_calls_seen(rig)[n_tool:]}"
+
+    def resource_text():
+        """The text of an embedded resource is text: it is masked before the model, with the conversation's labels."""
+        r = mcp_call(rig, http, {}, session, name="get_note")
+        body = json.dumps(r.json())
+        if r.status_code != 200 or "Henrik" in body or "[PERSON_" not in body:
+            return f"status {r.status_code}: {body[:240]}"
+
+    check("the text of an embedded resource in a result is masked", resource_text)
+    check("a chat or Responses body that claims to be an MCP call is still masked", forged_flags)
+    check("an image in a tool result is removed with OPAMI_ATTACHMENTS=block", image_in_result)
+    check("a label that was never shown to the model is not restored in a tool call", hidden_label_stays)
+    check("arguments restored before the tool, result masked before the model", restored_and_masked)
+    check("structured content of the result is masked too", structured_text_masked)
+    check("a call with no session gets a table of its own and nothing is restored", no_session)
+    check("another key with the same session id restores nothing", other_key)
+
+
+def run_monitor(rig, results):
+    """Monitor mode: the original text goes to the model, nothing is restored, the API is still asked once per new text."""
+    http = httpx.Client(base_url=rig.proxy_url, timeout=60, headers={"Authorization": f"Bearer {rig.key}"})
+
+    def check(name, fn):
+        try:
+            why = fn()
+        except Exception as e:
+            why = f"{type(e).__name__}: {e}"
+        results.append({"route": "monitor", "check": name, "ok": why is None, "note": why or ""})
+        print(f"{'PASS' if why is None else 'FAIL'} [monitor] {name}" + (f": {why}" if why else ""), flush=True)
+
+    def original_goes_on():
+        n = len(rig.model_log())
+        r = http.post("/v1/chat/completions", json={"model": "fake", "messages": [{"role": "user", "content": "Marta Kowalczyk wrote to us about invoice 7."}]})
+        up = sent_to_model(rig, n)
+        if r.status_code != 200 or "Marta Kowalczyk" not in up or "[PERSON" in up:
+            return f"status {r.status_code}, the model received: {up[:200]}"
+
+    def streamed_and_responses():
+        n = len(rig.model_log())
+        with http.stream("POST", "/v1/chat/completions", json={"model": "fake", "stream": True, "messages": [{"role": "user", "content": "Henrik Solberg called."}]}) as r:
+            list(r.iter_lines())
+        r2 = http.post("/v1/responses", json={"model": "fake", "input": "Henrik Solberg called again."})
+        up = sent_to_model(rig, n)
+        if r2.status_code != 200 or "[PERSON" in up or up.count("Henrik Solberg") < 2:
+            return f"the model received: {up[:200]}"
+
+    def new_text_only():
+        n = len(rig.protect_log())
+        first = "Marta Kowalczyk asked for a refund."
+        r1 = http.post("/v1/chat/completions", json={"model": "fake", "messages": [{"role": "user", "content": first}]})
+        a1 = text_in_chat(r1.json())
+        new = "Henrik Solberg will call back."
+        http.post("/v1/chat/completions", json={"model": "fake", "messages": [{"role": "user", "content": first}, {"role": "assistant", "content": a1}, {"role": "user", "content": new}]})
+        sent = [c["text"] for c in rig.protect_log()[n:]]
+        if sent != [first, new]:
+            return f"the API received {sent}"
+
+    def mcp_unchanged():
+        n = len(tool_calls_seen(rig))
+        r = mcp_call(rig, http, {"name": "[PERSON_1]"}, "mon-1")
+        text = tool_text(r)
+        if [g["name"] for g in tool_calls_seen(rig)[n:]] != ["[PERSON_1]"] or "Henrik Solberg" not in text or "marta@example.com" not in text:
+            return f"the tool received {tool_calls_seen(rig)[n:]}, the model would receive: {text[:200]}"
+
+    def api_down_goes_on():
+        rig.protect.terminate()
+        rig.protect.wait(10)
+        n = len(rig.model_log())
+        r = http.post("/v1/chat/completions", json={"model": "fake", "messages": [{"role": "user", "content": "Marta Kowalczyk is on the phone."}]})
+        if r.status_code != 200 or len(rig.model_log()) != n + 1:
+            return f"status {r.status_code}, requests reaching the model: {len(rig.model_log()) - n}"
+        if "Marta Kowalczyk" not in sent_to_model(rig, n):
+            return "the model did not receive the original text"
+
+    check("the original text goes on, nothing is masked", original_goes_on)
+    check("streamed chat and Responses go on unchanged", streamed_and_responses)
+    check("only new text is sent to the API, the answer is known history", new_text_only)
+    check("MCP arguments and result go on unchanged", mcp_unchanged)
+    check("the API being down lets the request through (OPAMI_MONITOR_ON_ERROR=allow)", api_down_goes_on)
+
+
+def run_report(rig, results):
+    """The counters were written to Redis in the background, and the report command reads them: numbers only, no value."""
+    if not rig.redis_url:
+        print("SKIP [report] no redis-server found: counters and report not exercised", flush=True)
+        return
+    env = {**os.environ, "OPAMI_REDIS_URL": rig.redis_url, "OPAMI_API_KEY": "opk_test_key_000"}
+    why, out = "no counters after 15 s", ""
+    end = time.time() + 15
+    while time.time() < end:
+        done = subprocess.run([sys.executable, str(ROOT / "opami_guardrail.py"), "report", "--days", "7", "--format", "json"], env=env, capture_output=True, text=True)
+        out = done.stdout
+        try:
+            total = json.loads(out)["current"]["total"]
+        except ValueError:
+            total = None
+        if total and total["requests"] > 0 and total["detections"] > 0 and total["refused"] > 0:
+            why = None
+            break
+        time.sleep(1)
+    if why is None:
+        text = subprocess.run([sys.executable, str(ROOT / "opami_guardrail.py"), "report", "--days", "7"], env=env, capture_output=True, text=True).stdout
+        if any(v in out + text for v in ("Marta", "Henrik", "marta@example.com", "Kowalczyk", "Solberg")):
+            why = "the report holds a value"
+        elif "person.name.full" not in text:
+            why = "no type in the report"
+    results.append({"route": "report", "check": "counters are written to Redis and the report reads them, with no value", "ok": why is None, "note": why or ""})
+    print(f"{'PASS' if why is None else 'FAIL'} [report] counters are written to Redis and the report reads them, with no value" + (f": {why}" if why else ""), flush=True)
+
+
+def run_protect(rig, results, mcp_supported):
+    run_route(rig, "chat", results)
+    run_route(rig, "responses", results)
+    if mcp_supported:
+        run_mcp(rig, results)
+    else:
+        print("SKIP [mcp] this LiteLLM has no post_mcp_call hook: MCP traffic is not covered", flush=True)
+    run_report(rig, results)
+    # last: the API is down, the request must fail closed
+    rig.protect.terminate()
+    rig.protect.wait(10)
+    if mcp_supported:
+        http = httpx.Client(base_url=rig.proxy_url, timeout=60, headers={"Authorization": f"Bearer {rig.key}"})
+        n_tool = len(tool_calls_seen(rig))
+        r = mcp_call(rig, http, {"name": "Zed Quinn"}, "mcp-conv-1")  # a result the plugin has not seen: it needs the API
+        body = r.text
+        ok = (r.status_code >= 400 or r.json().get("isError")) and "Henrik" not in body and "marta@example.com" not in body
+        note = "" if ok else f"status {r.status_code}: {body[:200]}"
+        results.append({"route": "mcp", "check": "API down: the tool result is blocked", "ok": bool(ok), "note": note})
+        print(f"{'PASS' if ok else 'FAIL'} [mcp] API down: the tool result is blocked" + (f": {note}" if note else ""), flush=True)
+    for route, url, payload in (("chat", "/v1/chat/completions", {"model": "fake", "messages": [{"role": "user", "content": "Marta Kowalczyk is on the phone."}]}),
+                                ("responses", "/v1/responses", {"model": "fake", "input": "Marta Kowalczyk is on the phone."})):
+        n = len(rig.model_log())
+        r = httpx.post(rig.proxy_url + url, json=payload, timeout=60, headers={"Authorization": f"Bearer {rig.key}"})
+        ok = r.status_code >= 400 and len(rig.model_log()) == n
+        note = "" if ok else f"status {r.status_code}, requests reaching the model: {len(rig.model_log()) - n}"
+        results.append({"route": route, "check": "API down: request fails closed", "ok": ok, "note": note})
+        print(f"{'PASS' if ok else 'FAIL'} [{route}] API down: request fails closed" + (f": {note}" if note else ""), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", help="write the results to this file")
+    ap.add_argument("--monitor", action="store_true", help="run the checks of monitor mode instead of protect mode")
     ap.add_argument("--expect-known-limits", action="store_true",
                     help="exit 1 only for a failure that is not a known limit, or a known limit that now passes")
     args = ap.parse_args()
@@ -403,25 +673,22 @@ def main():
     from importlib.metadata import version
     ver = version("litellm")
     print(f"LiteLLM {ver}", flush=True)
-    rig = Rig()
+    from litellm.proxy.utils import ProxyLogging
+    mcp_supported = hasattr(ProxyLogging, "post_mcp_call_hook")
+    rig = Rig("monitor" if args.monitor else "protect")
     results = []
     try:
         rig.start()
-        run_route(rig, "chat", results)
-        run_route(rig, "responses", results)
-        # last: the API is down, the request must fail closed
-        rig.protect.terminate()
-        rig.protect.wait(10)
-        for route, url, payload in (("chat", "/v1/chat/completions", {"model": "fake", "messages": [{"role": "user", "content": "Marta Kowalczyk is on the phone."}]}),
-                                    ("responses", "/v1/responses", {"model": "fake", "input": "Marta Kowalczyk is on the phone."})):
-            n = len(rig.model_log())
-            r = httpx.post(rig.proxy_url + url, json=payload, timeout=60, headers={"Authorization": f"Bearer {rig.key}"})
-            ok = r.status_code >= 400 and len(rig.model_log()) == n
-            note = "" if ok else f"status {r.status_code}, requests reaching the model: {len(rig.model_log()) - n}"
-            results.append({"route": route, "check": "API down: request fails closed", "ok": ok, "note": note})
-            print(f"{'PASS' if ok else 'FAIL'} [{route}] API down: request fails closed" + (f": {note}" if note else ""), flush=True)
+        if args.monitor:
+            run_monitor(rig, results)
+        else:
+            run_protect(rig, results, mcp_supported)
     finally:
         rig.stop()
+    sys.exit(_finish(results, ver, args))
+
+
+def _finish(results, ver, args):
     if args.json:
         Path(args.json).write_text(json.dumps({"litellm": ver, "results": results}, indent=1))
     failed = [r for r in results if not r["ok"]]
@@ -430,8 +697,8 @@ def main():
         surprise = [r for r in results if (not r["ok"]) != ((r["route"], r["check"]) in KNOWN_LIMITS)]
         for r in surprise:
             print(f"UNEXPECTED [{r['route']}] {r['check']}: {'failed' if not r['ok'] else 'now passes'}")
-        sys.exit(1 if surprise else 0)
-    sys.exit(1 if failed else 0)
+        return 1 if surprise else 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

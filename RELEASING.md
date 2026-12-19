@@ -14,3 +14,7 @@ Notes for maintainers. The publish workflow is `.github/workflows/publish.yml`. 
 ## Later releases
 
 Change `__version__` in `opami_guardrail.py` and add a section to `CHANGELOG.md` in a pull request. Merge it, then tag `v<version>` on `main`, push the tag and approve the `publish` job. The build fails when the tag and `__version__` differ.
+
+## TODO for the maintainer: LiteLLM main
+
+The plugin leans on LiteLLM internals that are not a public contract: the MCP hooks, the `should_run_guardrail` call with an MCP event, the log object's details, `decrypted_response_id`. Add a scheduled workflow that installs LiteLLM from its main branch every night, runs `compat/run.py` and `compat/run.py --monitor`, and opens an issue when a check fails. It is not created here: it is a decision about Actions minutes. Until then the CI job named "latest (allowed to fail)" is the only early warning.
