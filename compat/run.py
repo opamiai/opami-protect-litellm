@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -56,6 +57,7 @@ class Rig:
         self.procs = []
         self.tmp = tempfile.TemporaryDirectory()
         self.protect_port, self.model_port, self.proxy_port, self.mcp_port = free_port(), free_port(), free_port(), free_port()
+        self.redis_url = None
         self.mcp_log = Path(self.tmp.name) / "mcp_calls.jsonl"
         self.protect_url = f"http://127.0.0.1:{self.protect_port}"
         self.model_url = f"http://127.0.0.1:{self.model_port}"
@@ -74,6 +76,18 @@ class Rig:
         mcp = subprocess.Popen([py, str(HERE / "fake_mcp.py"), "--port", str(self.mcp_port)],
                                env={**os.environ, "FAKE_MCP_LOG": str(self.mcp_log)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs += [self.protect, model, mcp]
+        if shutil.which("redis-server"):  # a real Redis for the conversations and the counters
+            port = free_port()
+            self.procs.append(subprocess.Popen([shutil.which("redis-server"), "--port", str(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no"],
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            self.redis_url = f"redis://127.0.0.1:{port}/0"
+            end = time.time() + 20
+            while time.time() < end:
+                try:
+                    socket.create_connection(("127.0.0.1", port), 1).close()
+                    break
+                except OSError:
+                    time.sleep(0.2)
         wait_for(self.protect_url + "/_log", self.procs)
         wait_for(self.model_url + "/_log", self.procs)
         wait_for(f"http://127.0.0.1:{self.mcp_port}/mcp", self.procs)
@@ -115,7 +129,7 @@ guardrails:
       default_on: true
 """)
         env = {"PATH": str(Path(py).parent) + ":/usr/bin:/bin", "HOME": self.tmp.name, "OPAMI_API_KEY": "opk_test_key_000",
-               "OPAMI_BASE_URL": self.protect_url, "OPAMI_ATTACHMENTS": "block", "OPAMI_MODE": self.mode, "LITELLM_MODE": "PRODUCTION", "LITELLM_MASTER_KEY": self.master,
+               "OPAMI_BASE_URL": self.protect_url, "OPAMI_ATTACHMENTS": "block", "OPAMI_MODE": self.mode, **({"OPAMI_REDIS_URL": self.redis_url} if self.redis_url else {}), "LITELLM_MODE": "PRODUCTION", "LITELLM_MASTER_KEY": self.master,
                "LITELLM_LOG": "ERROR", "DISABLE_SCHEMA_UPDATE": "true"}
         proxy = subprocess.Popen([str(Path(py).parent / "litellm"), "--config", str(cfg / "config.yaml"), "--host", "127.0.0.1",
                                   "--port", str(self.proxy_port)], env=env, cwd=self.tmp.name,
@@ -404,8 +418,8 @@ def run_route(rig, route, results):
 KNOWN_LIMITS = set()
 
 
-def mcp_call(rig, http, args, session=None):
-    body = {"server_id": "crm", "name": "lookup_customer", "arguments": args}
+def mcp_call(rig, http, args, session=None, name="lookup_customer"):
+    body = {"server_id": "crm", "name": name, "arguments": args}
     if session:
         body["litellm_session_id"] = session
     return http.post("/mcp-rest/tools/call", json=body)
@@ -466,7 +480,7 @@ def run_mcp(rig, results):
         if r.status_code != 200 or [g["name"] for g in tool_calls_seen(rig)[n_tool:]] != ["[PERSON_1]"]:
             return f"the tool received {tool_calls_seen(rig)[n_tool:]}"
         text = tool_text(r)
-        if "Henrik" in text or "marta@example.com" in text or "[PERSON_1]" not in text:
+        if "Henrik" in text or "marta@example.com" in text or "[PERSON_c" not in text or "[PERSON_1]" in text:
             return f"result: {text[:200]}"
 
     def other_key():
@@ -486,7 +500,22 @@ def run_mcp(rig, results):
         if r1.status_code != 200 or r2.status_code != 200 or "Marta" in up or "Henrik" in up or "[PERSON_" not in up:
             return f"status {r1.status_code}/{r2.status_code}, the model received: {up[:200]}"
 
+    def image_in_result():
+        r = mcp_call(rig, http, {}, session, name="get_chart")
+        kinds = [c.get("type") for c in (r.json().get("content") or [])]
+        if r.status_code != 200 or "image" in kinds:
+            return f"status {r.status_code}, the model would receive blocks of type {kinds}"
+
+    def hidden_label_stays():
+        """A label of the table that was never shown is not restored in a tool call."""
+        n_tool = len(tool_calls_seen(rig))
+        mcp_call(rig, http, {"name": "[PERSON_9]"}, session)
+        if [g["name"] for g in tool_calls_seen(rig)[n_tool:]] != ["[PERSON_9]"]:
+            return f"the tool received {tool_calls_seen(rig)[n_tool:]}"
+
     check("a chat or Responses body that claims to be an MCP call is still masked", forged_flags)
+    check("an image in a tool result is removed with OPAMI_ATTACHMENTS=block", image_in_result)
+    check("a label that was never shown to the model is not restored in a tool call", hidden_label_stays)
     check("arguments restored before the tool, result masked before the model", restored_and_masked)
     check("structured content of the result is masked too", structured_text_masked)
     check("a call with no session gets a table of its own and nothing is restored", no_session)
@@ -556,6 +585,35 @@ def run_monitor(rig, results):
     check("the API being down lets the request through (OPAMI_MONITOR_ON_ERROR=allow)", api_down_goes_on)
 
 
+def run_report(rig, results):
+    """The counters were written to Redis in the background, and the report command reads them: numbers only, no value."""
+    if not rig.redis_url:
+        print("SKIP [report] no redis-server found: counters and report not exercised", flush=True)
+        return
+    env = {**os.environ, "OPAMI_REDIS_URL": rig.redis_url, "OPAMI_API_KEY": "opk_test_key_000"}
+    why, out = "no counters after 15 s", ""
+    end = time.time() + 15
+    while time.time() < end:
+        done = subprocess.run([sys.executable, str(ROOT / "opami_guardrail.py"), "report", "--days", "7", "--format", "json"], env=env, capture_output=True, text=True)
+        out = done.stdout
+        try:
+            total = json.loads(out)["current"]["total"]
+        except ValueError:
+            total = None
+        if total and total["requests"] > 0 and total["detections"] > 0 and total["refused"] > 0:
+            why = None
+            break
+        time.sleep(1)
+    if why is None:
+        text = subprocess.run([sys.executable, str(ROOT / "opami_guardrail.py"), "report", "--days", "7"], env=env, capture_output=True, text=True).stdout
+        if any(v in out + text for v in ("Marta", "Henrik", "marta@example.com", "Kowalczyk", "Solberg")):
+            why = "the report holds a value"
+        elif "person.name.full" not in text:
+            why = "no type in the report"
+    results.append({"route": "report", "check": "counters are written to Redis and the report reads them, with no value", "ok": why is None, "note": why or ""})
+    print(f"{'PASS' if why is None else 'FAIL'} [report] counters are written to Redis and the report reads them, with no value" + (f": {why}" if why else ""), flush=True)
+
+
 def run_protect(rig, results, mcp_supported):
     run_route(rig, "chat", results)
     run_route(rig, "responses", results)
@@ -563,6 +621,7 @@ def run_protect(rig, results, mcp_supported):
         run_mcp(rig, results)
     else:
         print("SKIP [mcp] this LiteLLM has no post_mcp_call hook: MCP traffic is not covered", flush=True)
+    run_report(rig, results)
     # last: the API is down, the request must fail closed
     rig.protect.terminate()
     rig.protect.wait(10)

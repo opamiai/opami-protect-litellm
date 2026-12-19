@@ -10,7 +10,11 @@ import argparse
 import json
 import os
 
-from mcp.server.mcpserver import MCPServer
+import base64
+
+from mcp.server.mcpserver import Image, MCPServer
+
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
 
 
 def build(port):
@@ -23,6 +27,11 @@ def build(port):
             f.write(json.dumps({"name": name, "city": city}) + "\n")
         return {"summary": f"Customer record for {name}, account manager Henrik Solberg.",
                 "contacts": [{"email": "marta@example.com", "label": name}]}
+
+    @mcp.tool()
+    def get_chart() -> Image:
+        """A picture, to see how an image block in a result is handled."""
+        return Image(data=PNG, format="png")
     return mcp
 
 

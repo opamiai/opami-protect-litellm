@@ -18,13 +18,22 @@ Review fixes:
 - An MCP call is recognised from what LiteLLM does (the MCP event it asks the guardrail about, or the call type of its own log object), not from keys in the request body.
 - The caller is read only from what LiteLLM writes after authentication, never from the top of the request body. Keys are built from length-prefixed parts and identifiers are cleaned and capped.
 
+Review fixes, second round:
+
+- `pre_mcp_call` restores only labels that were shown to the model in the conversation. New `OPAMI_MCP_RESTORE=all|none|<names>` limits which tools receive real values. A label that only appears as literal text in a tool result is never restored.
+- A tool result that belongs to no conversation is masked in a label namespace of its own and never restored.
+- Monitor mode keeps no label table, no answers and no shown labels, only the fingerprints of texts it has seen.
+- Counters are added up in memory and written to Redis in the background with `HINCRBY`; the model and key names in rows are cleaned, capped and bounded to 500 rows a day.
+- MCP results are refused when the plugin cannot tell which call they belong to, or when LiteLLM lacks a hook the plugin needs. Images in MCP results follow `OPAMI_ATTACHMENTS`.
+- Only a failure to reach the API (connection, 5xx) can be let through by `OPAMI_ON_ERROR=allow`, and only that counts toward the breaker, once per request. `OPAMI_ALLOW_MAX_SECONDS` bounds a long outage.
+
 New in 0.2.0:
 
 - MCP traffic: with `pre_mcp_call` and `post_mcp_call` in `mode`, labels in the arguments of an MCP tool call are put back to the real values before the tool, and the result of the tool is masked before it goes to the model, with the conversation's table when the call names its session. A call that cannot be tied to a conversation gets a table for that call only.
 - Monitor mode (`OPAMI_MODE=monitor`): detects and counts, sends the original text on, restores nothing. `OPAMI_MONITOR_ON_ERROR=allow|block` sets what happens when Opami Protect fails.
 - Counters in both modes: per UTC day, key, model and direction, numbers only, kept 100 days in the store.
 - `python -m opami_guardrail report` and the `opami-protect-report` command: a plain text, HTML or JSON report from the counters in Redis.
-- The caller is now identified by the value of its key, not by the name of the field it sits in, so the same key is the same caller on chat, on the Responses API and on an MCP call.
+- The caller is now identified by the value of its key, not by the name of the field it sits in. With no end user set, the same key is the same caller on chat, on the Responses API and on an MCP call. When the application sets an end user, the MCP call must carry the same end user to find the conversation; otherwise it belongs to none.
 
 ## 0.1.0 - 2026-12-19
 

@@ -470,6 +470,7 @@ def detect_once(g, sleep):
 
     async def one_request():
         og._reach_marks.set([])  # what apply_guardrail does for each request
+        og._probe_owner.set(None)
         return await g._detect("Marta Kowalczyk wrote.", {})
     try:
         return asyncio.run(one_request())
@@ -657,7 +658,7 @@ class FakeRedis:
     """The few commands the Redis store uses."""
 
     def __init__(self):
-        self.kv, self.ttls, self.lock_ok, self.release_fails = {}, {}, True, False
+        self.kv, self.ttls, self.lock_ok, self.release_fails, self.hashes = {}, {}, True, False, {}
 
     async def getex(self, key, ex=None):
         if key in self.kv:
@@ -669,6 +670,34 @@ class FakeRedis:
 
     async def get(self, key):
         return self.kv.get(key)
+
+    def pipeline(self, transaction=False):
+        outer, ops = self, []
+
+        class Pipe:
+            def hsetnx(self, name, field, value):
+                ops.append(("hsetnx", name, field, value))
+
+            def hincrby(self, name, field, n):
+                ops.append(("hincrby", name, field, n))
+
+            def expire(self, name, ttl):
+                ops.append(("expire", name, ttl))
+
+            async def execute(self):
+                for op, name, a, *rest in ops:
+                    if op == "hsetnx":
+                        outer.hashes.setdefault(name, {}).setdefault(a, rest[0])
+                    elif op == "hincrby":
+                        h = outer.hashes.setdefault(name, {})
+                        h[a] = h.get(a, 0) + rest[0]
+                    else:
+                        outer.ttls[name] = a
+                ops.clear()
+        return Pipe()
+
+    async def hgetall(self, name):
+        return dict(self.hashes.get(name, {}))
 
     def lock(self, name, timeout=None, blocking_timeout=None):
         outer = self
@@ -771,10 +800,15 @@ def test_an_mcp_call_that_cannot_be_tied_to_a_conversation_gets_a_table_for_that
     g = plugin()
     a = mcp_call(g, ["Marta Kowalczyk and Henrik Solberg"], "response")
     b = mcp_call(g, ["Henrik Solberg"], "response")
-    assert a == ["[PERSON_1] and [PERSON_2]"] and b == ["[PERSON_1]"]   # nothing is kept between the two
-    assert not g.store.data and not g.store.ptrs
+    assert re.fullmatch(r"\[PERSON_c[0-9a-f]{4}_1\] and \[PERSON_c[0-9a-f]{4}_2\]", a[0]) and re.fullmatch(r"\[PERSON_c[0-9a-f]{4}_1\]", b[0])
+    assert not g.store.data and not g.store.ptrs                   # nothing is kept, and the labels are in a namespace of their own
     # a caller whose key is unknown is never tied to a session
-    assert mcp_call(g, ["Marta Kowalczyk"], "response", key="") == ["[PERSON_1]"] and not g.store.data
+    assert re.fullmatch(r"\[PERSON_c[0-9a-f]{4}_1\]", mcp_call(g, ["Marta Kowalczyk"], "response", key="")[0]) and not g.store.data
+    # and such a label is never restored, in an answer or in a tool call, whoever's it looks like
+    call(g, ["Henrik Solberg wrote."], lambda t: "x", meta={"user_api_key_hash": "k1"}, session="s")
+    label = re.search(r"\[PERSON_c[0-9a-f]{4}_1\]", a[0]).group(0)
+    assert call(g, ["Any news?"], lambda t: f"Ask {label}.", meta={"user_api_key_hash": "k1"}, session="s")[1] == f"Ask {label}."
+    assert mcp_call(g, [label], "request", session="s") == [label]
 
 
 def test_the_result_of_an_mcp_tool_fails_closed():
@@ -1004,7 +1038,9 @@ def test_the_counters_are_kept_100_days_in_memory_and_in_redis_encrypted():
         s = RedisStore(None, 600, b"opk_test", client=r)
         await s.stats_add("2026-12-19", one)
         await s.stats_add("2026-12-19", one)
-        assert r.ttls["opami:stats:2026-12-19"] == 101 * 86400 and b"request" not in r.kv["opami:stats:2026-12-19"]
+        assert r.ttls["opami:stats:2026-12-19"] == 101 * 86400 and r.ttls["opami:statsrows:2026-12-19"] == 101 * 86400
+        assert all(b"request" not in v for v in r.hashes["opami:statsrows:2026-12-19"].values())    # the row names are encrypted
+        assert any(f.endswith(":requests") and n == 2 for f, n in r.hashes["opami:stats:2026-12-19"].items())
         assert (await s.stats_read(["2026-12-19", "2026-12-18"])) == {"2026-12-19": {"k\x1fm\x1frequest": {**new_tally(), "requests": 2, "types": {"person.name.full": 4}}}}
     asyncio.run(go())
 
@@ -1140,12 +1176,6 @@ def test_the_breaker_opens_after_five_requests_in_a_row_could_not_reach_the_api_
     g.queue[:] = [Reply(200, body=GOOD)] * 2
     assert detect_once(g, sleep) == GOOD and g.breaker.opened is None and g.breaker.fails == 0   # a good probe closes it
     assert detect_once(g, sleep) == GOOD
-    # a 4xx to the probe says the API is up: it closes the breaker too
-    g.breaker.fails, g.breaker.opened, g.breaker.open_since = 5, g.breaker.opened or 1.0, 1.0
-    g.breaker.opened = -100.0
-    g.queue.append(Reply(422, body={"error": {"code": "invalid_request"}}))
-    detect_once(g, sleep)
-    assert g.breaker.opened is None
 
 
 def test_only_a_connection_that_cannot_be_opened_and_a_5xx_count_toward_the_breaker_once_per_request():
@@ -1357,6 +1387,244 @@ def test_after_the_breaker_has_been_open_for_allow_max_seconds_allow_blocks_unti
     assert run()["texts"] == ["[PERSON_1] wrote."] and g.breaker.opened is None
     state["down"] = True
     assert run("Henrik Solberg called.")["texts"] == ["Henrik Solberg called."]   # allow works again for a new, short outage
+
+
+def test_only_a_2xx_to_the_probe_closes_the_breaker_and_a_4xx_never_resets_the_outage_timer():
+    import httpx
+    import time
+
+    def opened():
+        g, waits, sleep = with_replies([httpx.ConnectError("x")] * 15)
+        for _ in range(5):
+            detect_once(g, sleep)
+        assert g.breaker.opened is not None
+        return g, sleep
+    # (a) during an open breaker a 4xx changes neither the state nor the time the outage has lasted
+    g, sleep = opened()
+    g.breaker.open_since -= 200
+    since = g.breaker.open_since
+    for code in (400, 401, 403, 422):
+        g.queue[:] = [Reply(code, body={"error": {"code": "x"}})]
+        e = detect_once(g, sleep)                                   # blocked at the gate: it never reaches the API
+        assert "paused" in str(e) and g.breaker.open_since == since and g.breaker.opened is not None
+    g.breaker.opened -= 31                                          # the pause is over: this request is the probe
+    g.queue[:] = [Reply(422, body={"error": {"code": "invalid_request"}})]
+    detect_once(g, sleep)
+    assert g.breaker.opened is not None and g.breaker.open_since == since and g.breaker.fails >= 5   # (c) a 4xx on the probe: still open, same timer
+    assert g.breaker.probe_at is None                               # and the probe slot is free again
+    # (c) so the next request becomes the probe
+    g.queue[:] = [Reply(200, body=GOOD)]
+    assert detect_once(g, sleep) == GOOD and g.breaker.opened is None and g.breaker.open_since is None
+    # (b) a 2xx that is not the probe's (a request that began before the breaker opened) does not close it
+    g, sleep = opened()
+    async def finish_late():
+        import opami_guardrail as og
+        og._probe_owner.set(None)
+        g.breaker.ok()                                              # what a late 200 does
+    asyncio.run(finish_late())
+    assert g.breaker.opened is not None
+    # the allow timer survives a 4xx: after 300 s open, allow blocks even though a tenant keeps drawing 4xx
+    g2 = failing_api(api_plugin(on_error="allow", allow_max_seconds=300), fail=lambda b: True)
+    g2.breaker.fails, g2.breaker.opened, g2.breaker.open_since = 5, time.monotonic(), time.monotonic() - 301
+    assert g2._allow_open() is False
+    g2.breaker.release()
+    assert g2._allow_open() is False and g2.breaker.open_for() > 300
+
+
+# ---- review findings: restore only what was shown, counters that cannot hurt, fail closed, monitor keeps nothing
+
+def conversation_with_hidden_label(g):
+    """A conversation whose table holds [PERSON_9] that no request ever showed to the model."""
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k1"}, session="s")
+    entry = next(k for k, v in g.store.data.items() if v[1].get("shown"))
+    mem = g.store.data[entry][1]
+    mem["table"]["entries"].append({"placeholder": "[PERSON_9]", "text": "Secret Person", "type": "person.name.full"})
+    return mem
+
+
+def test_an_mcp_call_restores_only_labels_that_were_shown_to_the_model_in_the_conversation():
+    g = plugin()
+    mem = conversation_with_hidden_label(g)
+    assert mem["shown"] == ["[PERSON_1]"]
+    assert mcp_call(g, ["[PERSON_1]", "[PERSON_9]"], "request", session="s") == ["Marta Kowalczyk", "[PERSON_9]"]
+    # a tool result that holds a literal label of the table (never shown) is not a label Opami issued for it
+    out = mcp_call(g, ["See [PERSON_9] and Henrik Solberg."], "response", session="s")
+    assert out == ["See [PERSON_9] and [PERSON_10]."]
+    assert set(mem["shown"]) == {"[PERSON_1]", "[PERSON_10]"}
+    # it comes back to the plugin as a message: the label it issued is shown, the literal one is not
+    sent, back = call(g, out, lambda t: "Write to [PERSON_10] and [PERSON_9].", meta={"user_api_key_hash": "k1"}, session="s")
+    assert sent == out and back == "Write to Henrik Solberg and [PERSON_9]."
+    # and a call to another tool does not turn it into somebody's name either
+    assert mcp_call(g, ["[PERSON_9]"], "request", session="s") == ["[PERSON_9]"]
+
+
+def test_opami_mcp_restore_says_which_tools_may_receive_real_values():
+    for setting, tool, server, expected in (("all", "t1", "crm", "Marta Kowalczyk"), ("none", "t1", "crm", "[PERSON_1]"),
+                                          ("t1", "t1", "crm", "Marta Kowalczyk"), ("t2", "t1", "crm", "[PERSON_1]"),
+                                          ("crm", "t1", "crm", "Marta Kowalczyk"), ("other, crm-t1", "t1", "crm", "Marta Kowalczyk"),
+                                          ("crm/t1", "t1", "crm", "Marta Kowalczyk"), ("wiki", "t1", "crm", "[PERSON_1]")):
+        g = plugin()
+        g.mcp_restore = OpamiProtect(api_key="opk_test", mcp_restore=setting).mcp_restore
+        call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k1"}, session="s")
+        got = mcp_call(g, ["[PERSON_1]"], "request", session="s", extra={"mcp_tool_name": tool, "mcp_server_name": server})
+        assert got == [expected], (setting, got)
+    assert OpamiProtect(api_key="opk_test").mcp_restore == "all"
+
+
+def test_a_tool_result_for_a_call_with_no_conversation_is_masked_in_a_label_namespace_of_its_own_and_nothing_is_stored():
+    g = plugin()
+    # the end user is set on chat but cannot be found on the MCP call: it finds no conversation
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k1", "user_api_key_end_user_id": "u1"}, session="s")
+    before = json.dumps(sorted(g.store.data))
+    out = mcp_call(g, ["Henrik Solberg joined."], "response", session="s")
+    assert re.fullmatch(r"\[PERSON_c[0-9a-f]{4}_1\] joined\.", out[0]) and json.dumps(sorted(g.store.data)) == before
+    assert mcp_call(g, ["[PERSON_1]"], "request", session="s") == ["[PERSON_1]"]
+
+
+def test_monitor_mode_keeps_no_table_no_answers_and_no_shown_labels_only_fingerprints_of_what_it_has_seen():
+    g = api_plugin(mode_of_work="monitor")
+    meta = {"user_api_key_hash": "k1"}
+    call(g, ["Marta Kowalczyk, marta@example.com wrote."], lambda t: "Answer for Marta Kowalczyk, Henrik Solberg.", meta=meta, session="s")
+    call(g, ["Marta Kowalczyk, marta@example.com wrote.", "Answer for Marta Kowalczyk, Henrik Solberg.", "Henrik Solberg too."], lambda t: "x", meta=meta, session="s")
+    blob = json.dumps(list(g.store.data.values()) + list(g.store.ptrs.values()))
+    assert not any(v in blob for v in ("Marta", "Henrik", "marta@", "Answer for", "PERSON_", "EMAIL_", "wrote"))
+    for entry in g.store.data.values():
+        assert entry[1]["table"] == {} and not any(entry[1]["msgs"].values()) and not entry[1].get("shown") and not entry[1].get("own")
+    assert g.sent == ["Marta Kowalczyk, marta@example.com wrote.", "Henrik Solberg too."] or g.sent.count("Marta Kowalczyk, marta@example.com wrote.") == 1
+    assert "Answer for Marta Kowalczyk, Henrik Solberg." not in g.sent[2:]       # the answer is known history: not sent again
+    mcp_call(g, ["Henrik Solberg"], "response", session="s")
+    assert json.dumps(list(g.store.data.values())).count("Henrik") == 0
+
+
+def test_an_mcp_result_is_refused_not_passed_on_when_the_plugin_cannot_tell_which_call_it_is():
+    g = plugin()
+    unknown = {"call_type": "call_mcp_tool", "litellm_call_id": "x", "metadata": {"user_api_key_hash": "k1"}}   # no event noted, no state
+    try:
+        asyncio.run(g.apply_guardrail({"texts": ["Henrik Solberg is the manager."]}, dict(unknown), "response"))
+    except Exception as e:
+        assert "MCP" in str(e) and "Henrik" not in str(e)
+    else:
+        raise AssertionError("the result went on unmasked")
+    m = api_plugin(mode_of_work="monitor")
+    assert asyncio.run(m.apply_guardrail({"texts": ["Henrik Solberg is the manager."]}, dict(unknown), "response")) == {"texts": ["Henrik Solberg is the manager."]}
+    # a LiteLLM that lacks what the plugin needs: results are refused in protect mode
+    g = plugin()
+    g.mcp_broken = True
+    try:
+        mcp_call(g, ["Henrik Solberg is the manager."], "response", session="s")
+    except Exception as e:
+        assert "lacks something" in str(e)
+    else:
+        raise AssertionError("a result went on although the plugin cannot cover MCP")
+    import opami_guardrail as og
+    assert plugin()._missing_for_mcp() == [] and og.OpamiProtect._missing_for_mcp() == []
+
+
+def test_an_image_or_a_file_in_an_mcp_result_follows_opami_attachments():
+    g = plugin()
+    g.attachments = "block"
+    blocks = [{"type": "text", "text": "hello"}, {"type": "image", "data": "AAAA"}, {"type": "audio", "data": "BBBB"}]
+    resp = NS(mcp_tool_call_response=list(blocks))
+    out = asyncio.run(g.async_post_mcp_tool_call_hook({"litellm_params": {"metadata": {"user_api_key_hash": "k1"}}, "model": "m"}, resp, None, None))
+    kinds = [b["type"] if isinstance(b, dict) else b.type for b in out.mcp_tool_call_response]
+    assert kinds == ["text", "text", "text"] and "removed" in str(out.mcp_tool_call_response[1])
+    only_text = NS(mcp_tool_call_response=[{"type": "text", "text": "hello"}])
+    assert asyncio.run(g.async_post_mcp_tool_call_hook({}, only_text, None, None)) is None
+    g.attachments = "allow"
+    assert asyncio.run(g.async_post_mcp_tool_call_hook({}, NS(mcp_tool_call_response=list(blocks)), None, None)) is None
+    g.attachments, g.monitor = "block", True
+    assert asyncio.run(g.async_post_mcp_tool_call_hook({}, NS(mcp_tool_call_response=list(blocks)), None, None)) is None
+
+
+def test_a_long_mcp_result_is_masked_in_pieces_and_put_together():
+    g = plugin()
+    text = "marta@example.com,\n" * 3000                  # whole words only: a cut falls between them
+    assert len(text) > 40_000
+    out = mcp_call(g, [text], "response", session="s")
+    assert all(len(c[0]) <= 18_000 for c in g.calls) and len(g.calls) >= 3
+    assert "marta" not in out[0] and out[0].count(",\n") == 3000 and len(set(re.findall(r"\[EMAIL_c[0-9a-f]{4}_1\]", out[0]))) == 1
+
+
+def test_no_choice_of_key_end_user_and_session_strings_makes_two_callers_share_a_key():
+    g = plugin()
+    k = g._key
+    assert k("s", '["k"]', "[]", "E1\x1fS1") != k("s", '["k"]', '["E1"]', "S1")
+    assert k("s", "a", "b\x1fc", "d") != k("s", "a", "b", "c\x1fd") and k("s", "ab", "c") != k("s", "a", "bc")
+    # a key holder with no end user cannot reach the conversation of one with an end user
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k1", "user_api_key_end_user_id": "E1"}, session="S1")
+    sent, _ = call(g, ["Henrik Solberg called."], lambda t: "x", meta={"user_api_key_hash": "k1"}, session="E1\x1fS1")
+    assert sent == ["[PERSON_1] called."]
+
+
+def test_hostile_model_alias_and_key_strings_cannot_split_inflate_or_fill_the_counters():
+    g = api_plugin()
+    base = {"messages": [], "litellm_metadata": {"user_api_key_alias": "evil\x1falias\x00" + "x" * 10_000}}
+
+    async def go():
+        for text, model in (("hello there", "evil\x1fmodel\nrequest"), ("hello there", "m" * 10_000_000), ("hello there", "")):
+            req = dict(base, metadata={"user_api_key_hash": "k1"}, model=model)
+            await g.apply_guardrail({"texts": [text]}, req, "request")
+        for i in range(2000):                                      # 2000 distinct models, one request each
+            await g.apply_guardrail({"texts": ["hello there"]}, dict(base, metadata={"user_api_key_hash": f"key{i}"}, model=f"model-{i}"), "request")
+        await g.flush_stats()
+    asyncio.run(go())
+    rows = next(iter(g.store.stats.values()))
+    assert len(rows) <= 501 and "other\x1fother\x1frequest" in rows
+    for row in rows:
+        parts = row.split("\x1f")
+        assert len(parts) == 3 and parts[2] in ("request", "tool_result") and len(parts[0]) <= 64 and len(parts[1]) <= 64
+        assert not re.search(r"[\x00-\x1e\x7f]", parts[0] + parts[1])
+    assert sum(r["requests"] for r in rows.values()) == 2003
+
+
+def test_counters_are_written_in_the_background_and_a_slow_or_failing_store_never_slows_a_request():
+    import time
+    g = api_plugin()
+    calls = []
+
+    async def hang(day, inc):
+        calls.append(day)
+        await asyncio.sleep(60)
+    g.store.stats_add = hang
+    import opami_guardrail as og
+    og.STATS_TIMEOUT = 0.05
+    try:
+        async def go():
+            t0 = time.monotonic()
+            for _ in range(5):
+                await g.apply_guardrail({"texts": ["hello there"]}, {"messages": [], "metadata": {"user_api_key_hash": "k1"}}, "request")
+            fast = time.monotonic() - t0
+            assert not calls and g.pending_stats                    # nothing was written on the request path
+            await g.flush_stats()                                  # the flush times out and is dropped
+            assert calls and not g.pending_stats
+            return fast
+        assert asyncio.run(go()) < 1
+    finally:
+        og.STATS_TIMEOUT = 3
+    # a store that raises: dropped, with one warning at most per minute
+    import logging
+    records = []
+
+    class H(logging.Handler):
+        def emit(self, r):
+            records.append(r.getMessage())
+    logging.getLogger("opami_guardrail").addHandler(H())
+    g = api_plugin()
+
+    async def boom(day, inc):
+        raise RuntimeError("redis is gone")
+    g.store.stats_add = boom
+
+    async def twice():
+        for _ in range(2):
+            await g.apply_guardrail({"texts": ["hello there"]}, {"messages": [], "metadata": {"user_api_key_hash": "k1"}}, "request")
+            await g.flush_stats()
+    asyncio.run(twice())
+    assert len([r for r in records if "could not be written" in r]) == 1 and not any("hello" in r for r in records)
+    # at shutdown the counters held in memory are written
+    g = api_plugin()
+    asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, {"messages": [], "metadata": {"user_api_key_hash": "k1"}}, "request"))
+    assert sum(r["requests"] for rows in g.store.stats.values() for r in rows.values()) == 1
 
 
 if __name__ == "__main__":
