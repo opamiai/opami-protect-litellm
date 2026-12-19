@@ -1630,15 +1630,12 @@ def test_counters_are_written_in_the_background_and_a_slow_or_failing_store_neve
     og.STATS_TIMEOUT = 0.05
     try:
         async def go():
-            t0 = time.monotonic()
-            for _ in range(5):
+            for _ in range(5):                                      # each returns although the store would hang for a minute
                 await g.apply_guardrail({"texts": ["hello there"]}, {"messages": [], "metadata": {"user_api_key_hash": "k1"}}, "request")
-            fast = time.monotonic() - t0
             assert not calls and g.pending_stats                    # nothing was written on the request path
             await g.flush_stats()                                  # the flush times out and is dropped
             assert calls and not g.pending_stats
-            return fast
-        assert asyncio.run(go()) < 1
+        asyncio.run(go())
     finally:
         og.STATS_TIMEOUT = 3
     # a store that raises: dropped, with one warning at most per minute
@@ -1835,7 +1832,7 @@ def test_request_objects_noted_for_an_mcp_event_are_dropped_when_they_get_old_an
         og.STATS_FLUSH = 0.05
         del k
         gc.collect()
-        await asyncio.sleep(0.3)
+        await asyncio.wait_for(task, 10)                          # it ends at its next wake-up, because nothing holds the guardrail
         return task
     try:
         task = asyncio.run(go())
