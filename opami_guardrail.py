@@ -496,10 +496,9 @@ class OpamiProtect(CustomGuardrail):
         self.anon = os.urandom(16).hex()  # keeps callers with no key apart from every other process's
         self.warned = False
         restore_for = (kwargs.pop("mcp_restore", None) or env("OPAMI_MCP_RESTORE") or "all")
-        restore_for = restore_for.strip() if isinstance(restore_for, str) else restore_for
-        # which MCP tools may receive real values in their arguments: all, none, or a list of tool and server names
-        self.mcp_restore = restore_for.lower() if isinstance(restore_for, str) and restore_for.lower() in ("all", "none") else (
-            frozenset(x.strip() for x in (restore_for.split(",") if isinstance(restore_for, str) else restore_for) if x.strip()))
+        # which MCP tools may receive real values in their arguments: all, none, or exact pairs `server/tool`,
+        # a whole server `server/*`, or a tool of any server `*/tool`. No other form.
+        self.mcp_restore = self._parse_restore(restore_for)
         self.mcp_broken = bool(self._missing_for_mcp())
         if self.mcp_broken:
             log.error("Opami Protect: this LiteLLM lacks what MCP coverage needs (%s). Tool results may reach the model unmasked%s.",
@@ -510,6 +509,25 @@ class OpamiProtect(CustomGuardrail):
         super().__init__(**kwargs)
 
     # -- helpers
+
+    @staticmethod
+    def _parse_restore(value):
+        """OPAMI_MCP_RESTORE as "all", "none" or (exact pairs, servers, tools). A bad entry is an error at start."""
+        if isinstance(value, str) and value.strip().lower() in ("all", "none"):
+            return value.strip().lower()
+        entries = [x.strip() for x in (value.split(",") if isinstance(value, str) else value) if x.strip()]
+        pairs, servers, tools = set(), set(), set()
+        for entry in entries:
+            server, slash, tool = entry.partition("/")
+            if not slash or not server or not tool or (server == "*" and tool == "*"):
+                raise ValueError(f"Opami Protect: OPAMI_MCP_RESTORE entry {entry!r} must be server/tool, server/* or */tool (or the whole value all or none)")
+            if tool == "*":
+                servers.add(server)
+            elif server == "*":
+                tools.add(tool)
+            else:
+                pairs.add((server, tool))
+        return (frozenset(pairs), frozenset(servers), frozenset(tools))
 
     @staticmethod
     def _missing_for_mcp():
@@ -1120,15 +1138,18 @@ class OpamiProtect(CustomGuardrail):
     # values, and the result carries real values and goes to the model.
 
     def _may_restore(self, request_data, logging_obj):
-        """Whether the tool being called may receive real values (OPAMI_MCP_RESTORE: all, none, or tool and server names)."""
+        """Whether the tool being called may receive real values (OPAMI_MCP_RESTORE). The tool and the server are read only
+        from LiteLLM's own record of the call it is about to run (the log object's `mcp_tool_call_metadata`), never
+        from the request body, which a caller writes. No record, no restore."""
         if self.mcp_restore in ("all", "none"):
             return self.mcp_restore == "all"
-        details = getattr(logging_obj, "model_call_details", None)
-        meta = (details.get("mcp_tool_call_metadata") if isinstance(details, dict) else None) or {}
-        tool = request_data.get("mcp_tool_name") or meta.get("name")
-        server = request_data.get("mcp_server_name") or meta.get("mcp_server_name")
-        names = {tool, server, f"{server}-{tool}", f"{server}/{tool}", f"{server}_{tool}"} - {None}
-        return bool(names & self.mcp_restore)
+        details = None if isinstance(logging_obj, dict) else getattr(logging_obj, "model_call_details", None)
+        meta = details.get("mcp_tool_call_metadata") if isinstance(details, dict) else None
+        tool, server = (meta or {}).get("name"), (meta or {}).get("mcp_server_name")
+        if not (isinstance(tool, str) and isinstance(server, str) and tool and server):
+            return False
+        pairs, servers, tools = self.mcp_restore
+        return (server, tool) in pairs or server in servers or tool in tools
 
     @staticmethod
     def _relabel(text, token):

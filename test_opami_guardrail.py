@@ -759,9 +759,10 @@ def test_the_redis_store_encrypts_sets_a_ttl_and_handles_its_lock():
 
 # ---- MCP tool calls
 
-def mcp_call(g, texts, input_type, session=None, key="k1", logging_obj=True, extra=None):
+def mcp_call(g, texts, input_type, session=None, key="k1", logging_obj=True, extra=None, record=None):
     """What LiteLLM hands the guardrail for an MCP call: the arguments (request) or the result (response)."""
-    details = {"litellm_params": {"metadata": {"user_api_key_hash": key}, **({"litellm_session_id": session} if session else {})}}
+    details = {"litellm_params": {"metadata": {"user_api_key_hash": key}, **({"litellm_session_id": session} if session else {})},
+               **({"mcp_tool_call_metadata": record} if record is not None else {})}
     data = {"mcp_tool_name": "lookup_customer", "litellm_metadata": {"user_api_key_token": key}, **(extra or {})} if input_type == "request" \
         else {**details, "call_type": "call_mcp_tool", "mcp_tool_call_metadata": {"name": "lookup_customer"}}
     lo = NS(call_type="call_mcp_tool", model_call_details=details) if logging_obj else None
@@ -1458,17 +1459,40 @@ def test_an_mcp_call_restores_only_labels_that_were_shown_to_the_model_in_the_co
     assert mcp_call(g, ["[PERSON_9]"], "request", session="s") == ["[PERSON_9]"]
 
 
-def test_opami_mcp_restore_says_which_tools_may_receive_real_values():
-    for setting, tool, server, expected in (("all", "t1", "crm", "Marta Kowalczyk"), ("none", "t1", "crm", "[PERSON_1]"),
-                                          ("t1", "t1", "crm", "Marta Kowalczyk"), ("t2", "t1", "crm", "[PERSON_1]"),
-                                          ("crm", "t1", "crm", "Marta Kowalczyk"), ("other, crm-t1", "t1", "crm", "Marta Kowalczyk"),
-                                          ("crm/t1", "t1", "crm", "Marta Kowalczyk"), ("wiki", "t1", "crm", "[PERSON_1]")):
+def test_opami_mcp_restore_says_which_tools_may_receive_real_values_by_what_litellm_records_of_the_call():
+    def restored(setting, server, tool, body=None, record=True):
         g = plugin()
         g.mcp_restore = OpamiProtect(api_key="opk_test", mcp_restore=setting).mcp_restore
         call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k1"}, session="s")
-        got = mcp_call(g, ["[PERSON_1]"], "request", session="s", extra={"mcp_tool_name": tool, "mcp_server_name": server})
-        assert got == [expected], (setting, got)
-    assert OpamiProtect(api_key="opk_test").mcp_restore == "all"
+        got = mcp_call(g, ["[PERSON_1]"], "request", session="s", extra=body,
+                       record={"name": tool, "mcp_server_name": server} if record else None)
+        return got == ["Marta Kowalczyk"]
+    assert restored("all", "crm", "t1") and not restored("none", "crm", "t1")
+    assert restored("crm/t1", "crm", "t1") and not restored("crm/t2", "crm", "t1") and not restored("wiki/t1", "crm", "t1")
+    assert restored("crm/*", "crm", "anything") and not restored("crm/*", "wiki", "t1")           # a whole server
+    assert restored("*/search", "wiki", "search") and restored("*/search", "crm", "search") and not restored("*/search", "crm", "lookup")
+    assert restored("other/x, crm/t1", "crm", "t1") and restored("crm/a/b", "crm", "a/b")          # split on the first slash
+    # the body names an allowed tool, LiteLLM's record names another: no restore
+    body = {"mcp_tool_name": "allowed", "mcp_server_name": "crm", "mcp_tool_call_metadata": {"name": "allowed", "mcp_server_name": "crm"}}
+    assert not restored("crm/allowed", "crm", "other", body=body) and restored("crm/allowed", "crm", "allowed", body=body)
+    # joined names cannot collide: server a_b + tool c is not server a + tool b_c
+    assert not restored("a/b_c", "a_b", "c") and not restored("a_b/c", "a", "b_c") and restored("a_b/c", "a_b", "c") and restored("a/b_c", "a", "b_c")
+    # no record of the call, or an incomplete one: no restore, however the body is written
+    assert not restored("crm/t1", "crm", "t1", body={"mcp_tool_name": "t1", "mcp_server_name": "crm"}, record=False)
+    g = plugin()
+    g.mcp_restore = OpamiProtect(api_key="opk_test", mcp_restore="crm/t1").mcp_restore
+    call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k1"}, session="s")
+    for rec in ({"name": "t1"}, {"mcp_server_name": "crm"}, {"name": 5, "mcp_server_name": "crm"}, {}):
+        assert mcp_call(g, ["[PERSON_1]"], "request", session="s", record=rec) == ["[PERSON_1]"]
+    # a bad entry is an error at start
+    for bad in ("crm", "crm-t1", "/t1", "crm/", "*/*", "crm/t1,wiki"):
+        try:
+            OpamiProtect(api_key="opk_test", mcp_restore=bad)
+        except ValueError as e:
+            assert "OPAMI_MCP_RESTORE" in str(e) and bad.split(",")[-1].strip() in str(e)
+        else:
+            raise AssertionError("accepted " + bad)
+    assert OpamiProtect(api_key="opk_test").mcp_restore == "all" and OpamiProtect(api_key="opk_test", mcp_restore=" NONE ").mcp_restore == "none"
 
 
 def test_a_tool_result_for_a_call_with_no_conversation_is_masked_in_a_label_namespace_of_its_own_and_nothing_is_stored():

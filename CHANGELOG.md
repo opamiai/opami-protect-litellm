@@ -20,7 +20,7 @@ Review fixes:
 
 Review fixes, second round:
 
-- `pre_mcp_call` restores only labels that were shown to the model in the conversation. New `OPAMI_MCP_RESTORE=all|none|<names>` limits which tools receive real values. A label that only appears as literal text in a tool result is never restored.
+- `pre_mcp_call` restores only labels that were shown to the model in the conversation. New `OPAMI_MCP_RESTORE=all|none|<names>` limits which tools receive real values (`server/tool`, `server/*`, `*/tool`, matched exactly against LiteLLM's own record of the call). A label that only appears as literal text in a tool result is never restored.
 - A tool result that belongs to no conversation is masked in a label namespace of its own and never restored.
 - Monitor mode keeps no label table, no answers and no shown labels, only the fingerprints of texts it has seen.
 - Counters are added up in memory and written to Redis in the background with `HINCRBY`; the model and key names in rows are cleaned, capped and bounded to 500 rows a day.

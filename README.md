@@ -71,7 +71,7 @@ Set these as environment variables on the gateway.
 | `OPAMI_CONNECT_TIMEOUT` | `3` | Seconds to open a connection to the API. |
 | `OPAMI_BREAKER` | `on` | `on` stops calling the API for 30 seconds after 5 requests in a row could not reach it, then lets one request through to test it. `off` always tries. |
 | `OPAMI_ALLOW_MAX_SECONDS` | `300` | With `OPAMI_ON_ERROR=allow`: after the breaker has been open this long, requests are refused again until the API answers. |
-| `OPAMI_MCP_RESTORE` | `all` | Which MCP tools may receive real values in their arguments: `all`, `none`, or a comma list of tool and server names. See "MCP tool calls". |
+| `OPAMI_MCP_RESTORE` | `all` | Which MCP tools may receive real values in their arguments: `all`, `none`, or a comma list of `server/tool`, `server/*` and `*/tool`. See "MCP tool calls". |
 | `OPAMI_ON_ERROR` | `block` | What protect mode does when Opami cannot be reached. `block` refuses the request. `allow` sends it to the model **unmasked**. See "If Opami is unreachable". |
 | `OPAMI_MODE` | `protect` | `protect` masks and restores. `monitor` detects and counts, and sends the original text on. See "See what leaves first". |
 | `OPAMI_MONITOR_ON_ERROR` | `allow` | Monitor mode only: what to do when Opami Protect fails. `allow` lets the request through, `block` refuses it. |
@@ -154,7 +154,9 @@ What masking would have changed
 |---|---|
 | `all` (default) | Every MCP tool may receive real values in its arguments. |
 | `none` | No tool does: labels stay in the arguments as they are. Results are still masked. |
-| `crm,wiki-search` | Only the named tools and servers. A name is a tool name (`lookup_customer`), a server name (`crm`), or `server-tool`, `server/tool`, `server_tool`. |
+| `crm/lookup_customer,wiki/*,*/search` | Only what is listed. `server/tool` is one tool of one server, `server/*` is a whole server, `*/tool` is a tool of that name on any server. No other form is accepted, and a bad entry stops the gateway at start. |
+
+The tool and the server are taken from LiteLLM's own record of the call it is about to run, never from the request body, and the match is exact on both names (`a_b/c` and `a/b_c` are different tools). If LiteLLM's record cannot be found, nothing is restored.
 
 Even then, only labels that were shown to the model in this conversation are restored, as on chat. A label that is in the table but was never shown, or that only appears as literal text in a tool result, stays as it is.
 
