@@ -1076,6 +1076,7 @@ def test_the_report_on_fixed_counters():
     assert render_report(rep, "html").startswith("<!doctype html>") and "&" not in render_report(rep, "html").split("<pre")[1].split("</pre>")[0].replace("&amp;", "").replace("&lt;", "").replace("&gt;", "")
     # no earlier data
     assert "no earlier data" in render_text(build_report(fixed_counters(), 7, date(2026, 12, 24)))
+    assert "(1 day)" in render_text(build_report(fixed_counters(), 1, date(2026, 12, 18)))
 
 
 def test_the_report_command_needs_redis_and_reads_the_counters_from_it():

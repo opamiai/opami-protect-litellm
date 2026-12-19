@@ -1437,7 +1437,7 @@ def _change(now, before):
 def render_text(rep):
     """The report as plain text a manager can read. Counts only: no value and no text of any request."""
     cur, prev, per = rep["current"]["total"], rep["previous"]["total"], rep["period"]
-    lines = [f"Opami Protect report: {per['from']} to {per['to']} ({per['days']} days)", ""]
+    lines = [f"Opami Protect report: {per['from']} to {per['to']} ({per['days']} day{'s' if per['days'] != 1 else ''})", ""]
     lines.append(f"Requests checked:                 {cur['requests']:,}")
     if prev["requests"]:
         lines.append(f"Requests with private data:       {cur['flagged']:,} ({_share(cur):.1f}%), "
