@@ -1,0 +1,13 @@
+# Use the plugin file of this repository instead of the package from PyPI:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up --build -d
+#
+# The image then installs only the plugin's dependencies, and the file is mounted next to the config.
+services:
+  litellm:
+    build:
+      context: ./litellm
+      args:
+        PLUGIN_SPEC: "redis httpx cryptography"
+    volumes:
+      - ../../opami_guardrail.py:/app/opami_guardrail.py:ro
