@@ -26,7 +26,7 @@ OPAMI_REDIS_URL, OPAMI_CONVERSATION_TTL (seconds, default 3600), OPAMI_CONCURREN
 OPAMI_DEADLINE (seconds all the API calls of one request may take together, default 30),
 OPAMI_CONNECT_TIMEOUT (seconds to open a connection to the API, default 3), OPAMI_BREAKER (on or off: stop calling
 a dead API for a while, default on), OPAMI_ON_ERROR (block, the default, or allow: what protect mode does when the
-API cannot be reached; allow sends the request to the model unmasked),
+API cannot be reached; allow sends the request to the model unmasked), OPAMI_ALLOW_MAX_SECONDS (300),
 OPAMI_MODE (protect, the default, or monitor: detect and count, send the original text on),
 OPAMI_MONITOR_ON_ERROR (allow, the default, or block: what monitor mode does when Opami Protect fails),
 OPAMI_ATTACHMENTS (allow or block: what to do with files and images, which cannot be masked).
@@ -344,18 +344,22 @@ BREAKER_FAILURES, BREAKER_PAUSE = 5, 30
 CONNECT_TIMEOUT = 3
 
 _deadline = contextvars.ContextVar("opami_deadline", default=None)
+_reach_marks = contextvars.ContextVar("opami_reach_marks", default=None)  # set once this request has counted a failure toward the breaker
 _tally = contextvars.ContextVar("opami_tally", default=None)  # what the call being handled adds to the counters
 
 
 class _Breaker:
     """A circuit breaker for the Opami API, one per gateway process. After `limit` failures in a row it opens: calls
     fail at once, without waiting, for `pause` seconds. Then one call is let through as a probe: if it works the
-    breaker closes, if it fails it opens again. Only availability failures count (network errors, timeouts, 5xx and
-    a 429 that used up its wait). An answer of 4xx means the API is up and resets the count."""
+    breaker closes, if it fails it opens again. Only reachability failures count (a connection that cannot be opened,
+    a 5xx), and one request counts at most once. A read timeout, a 429 and every 4xx say nothing about whether the
+    API is reachable, so they never move it: one tenant's large or malformed requests cannot open it for the others.
+    ponytail: one breaker for the whole process. It is the ceiling of this design: a per-tenant breaker would stop
+    one tenant's failures from affecting others, and is not worth its complexity while only reachability counts."""
 
     def __init__(self, on=True, limit=BREAKER_FAILURES, pause=BREAKER_PAUSE):
         self.on, self.limit, self.pause = on, limit, pause
-        self.fails, self.opened, self.probe_at = 0, None, None
+        self.fails, self.opened, self.probe_at, self.open_since, self.reported = 0, None, None, None, False
 
     def blocked(self):
         if not self.on or self.opened is None:
@@ -366,16 +370,26 @@ class _Breaker:
             return False
         return True
 
+    def open_for(self):
+        """How many seconds the breaker has been open without a success in between."""
+        return 0 if self.opened is None else time.monotonic() - self.open_since
+
     def ok(self):
         if self.opened is not None:
             log.warning("Opami Protect: the API answers again, calls resume")
-        self.fails, self.opened, self.probe_at = 0, None, None
+        self.fails, self.opened, self.probe_at, self.open_since, self.reported = 0, None, None, None, False
+
+    def reached(self):
+        """An answer of 4xx: the API is up. It closes a breaker that is being probed, and moves nothing else."""
+        if self.probe_at is not None:
+            self.ok()
 
     def fail(self):
         self.fails += 1
         if self.on and (self.probe_at is not None or self.fails >= self.limit):
-            if self.probe_at is None:
-                log.warning("Opami Protect: %d calls to the API failed in a row; calls are paused for %d seconds", self.fails, self.pause)
+            if self.opened is None:
+                self.open_since = time.monotonic()
+                log.warning("Opami Protect: %d requests in a row could not reach the API; calls are paused for %d seconds", self.fails, self.pause)
             self.opened, self.probe_at = time.monotonic(), None
 
 
@@ -410,6 +424,7 @@ class OpamiProtect(CustomGuardrail):
         self.breaker = _Breaker(breaker == "on")
         # what protect mode does when the API cannot be reached (not when it refuses: a bad key, no credit, a
         # payload it will not take). "allow" sends the request to the model unmasked. Server configuration only.
+        self.allow_max = float(kwargs.pop("allow_max_seconds", None) or env("OPAMI_ALLOW_MAX_SECONDS") or 300)
         self.on_error = (kwargs.pop("on_error", None) or env("OPAMI_ON_ERROR") or "block").lower()
         if self.on_error not in ("block", "allow"):
             raise ValueError("Opami Protect: OPAMI_ON_ERROR must be block or allow")
@@ -613,20 +628,30 @@ class OpamiProtect(CustomGuardrail):
             wait = 0.3 * (attempt + 1)
         return min(max(wait, 0), 5)
 
+    def _reach_failed(self):
+        """The API could not be reached (a connection that cannot be opened, a 5xx): one count per request."""
+        marks = _reach_marks.get()
+        if marks is not None:
+            if marks:
+                return
+            marks.append(1)
+        self.breaker.fail()
+
     async def _detect(self, text, table):
-        """One call: the new text and the conversation's table in, the masked text and the updated table out."""
+        """One call: the new text and the conversation's table in, the masked text and the updated table out.
+        A refusal it raises is marked `unavailable` only when the API could not be reached (a connection that
+        cannot be opened, a 5xx, or the breaker open for that). A 429, a read timeout, waiting for a free slot of
+        this gateway and every 4xx are refusals that OPAMI_ON_ERROR=allow never turns into "send it unmasked"."""
         body = {"model": self.model, "text": text, "output": "placeholders", "labels": table or {}}
         if self.exclude:
             body["exclude"] = self.exclude
         headers = {"Authorization": f"Bearer {self.api_key}", "User-Agent": USER_AGENT}
         until = _deadline.get() or time.monotonic() + self.deadline
-        last = {"status": None}
+        last = {"status": None, "unreachable": False}
 
         def left():
             if until - time.monotonic() <= 0:
-                if last["status"] == 429:
-                    self.breaker.fail()  # the wait it asked for used up the time
-                raise self._refuse("the API did not answer in the time allowed for one request", unavailable=True)
+                raise self._refuse("the API did not answer in the time allowed for one request", unavailable=last["unreachable"])
             return until - time.monotonic()
 
         def gate():
@@ -638,7 +663,7 @@ class OpamiProtect(CustomGuardrail):
         try:
             await asyncio.wait_for(self.in_flight.acquire(), wait)
         except asyncio.TimeoutError:
-            raise self._refuse("the API is busy", unavailable=True)
+            raise self._refuse("the API is busy")  # this gateway's own limit, not a failure of the API
         try:
             for attempt in range(8):
                 if attempt:  # the first try passed the gate above; a probe must not be stopped by its own gate
@@ -647,12 +672,15 @@ class OpamiProtect(CustomGuardrail):
                     r = await self.http.post(self.api_base + "/v1/detect", json=body, headers=headers,
                                              timeout=httpx.Timeout(min(60, left()), connect=min(self.connect_timeout, left())))
                 except httpx.HTTPError as e:
-                    self.breaker.fail()
+                    unreachable = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
+                    last["unreachable"] = unreachable
+                    if unreachable:
+                        self._reach_failed()
                     if attempt < 2:
                         await asyncio.sleep(min(0.5, left()))
                         continue
-                    raise self._refuse(f"the API could not be reached ({type(e).__name__})", unavailable=True)
-                last["status"] = r.status_code
+                    raise self._refuse(f"the API could not be reached ({type(e).__name__})", unavailable=unreachable)
+                last["status"], last["unreachable"] = r.status_code, r.status_code >= 500
                 if r.status_code == 200:
                     self.breaker.ok()
                     try:
@@ -663,14 +691,14 @@ class OpamiProtect(CustomGuardrail):
                         raise self._refuse("the API did not return a label table")
                     self._count(text, data)
                     return data
-                if r.status_code == 429:  # busy, not down: the wait it asks for is kept, and counts only when it runs out
+                if r.status_code == 429:  # busy, not down: it moves nothing
                     await asyncio.sleep(min(self._wait(r, attempt), left()))
                     continue
                 if r.status_code >= 500:
-                    self.breaker.fail()
+                    self._reach_failed()
                     await asyncio.sleep(min(self._wait(r, attempt), left()))
                     continue
-                self.breaker.ok()  # a 4xx is an answer: the API is up. 401, 402, 403, 413, 422 never fail open
+                self.breaker.reached()  # a 4xx is an answer. 401, 402, 403, 413, 422 never fail open
                 try:
                     code = (r.json().get("error") or {}).get("code") if "json" in r.headers.get("content-type", "") else ""
                 except (ValueError, AttributeError):
@@ -678,9 +706,7 @@ class OpamiProtect(CustomGuardrail):
                 raise self._refuse(f"the API answered {r.status_code} {code}".strip())
         finally:
             self.in_flight.release()
-        if last["status"] == 429:
-            self.breaker.fail()
-        raise self._refuse("the API is busy", unavailable=True)
+        raise self._refuse("the API is busy", unavailable=last["status"] is not None and last["status"] >= 500)
 
     @staticmethod
     def _count(text, data):
@@ -800,7 +826,7 @@ class OpamiProtect(CustomGuardrail):
         tally, error = new_tally(), None
         # a copy to go back to: a failed call may have masked some of the strings before it failed
         before = copy.deepcopy(inputs) if self.on_error == "allow" and not self.monitor else None
-        token = _tally.set(tally)
+        token, marks = _tally.set(tally), _reach_marks.set([])
         try:
             out = await self._apply(inputs, request_data, input_type, logging_obj, mcp)
         except Exception as e:
@@ -808,7 +834,7 @@ class OpamiProtect(CustomGuardrail):
                 log.warning("Opami Protect: the request was let through after an error (%s): monitor mode does not stop traffic", type(e).__name__)
                 tally["errors"] += 1
                 out = inputs
-            elif before is not None and getattr(e, "opami_unavailable", False):
+            elif before is not None and getattr(e, "opami_unavailable", False) and self._allow_open():
                 # OPAMI_ON_ERROR=allow, and Opami could not be reached: the original goes on, unmasked. No state
                 # was kept for this call, so nothing is restored in its answer, and nothing it sent counts as masked.
                 log.warning("Opami Protect: the request %s was sent unmasked, Opami could not be reached (%s)",
@@ -824,10 +850,23 @@ class OpamiProtect(CustomGuardrail):
                 raise
         finally:
             _tally.reset(token)
+            _reach_marks.reset(marks)
         await self._record(request_data, logging_obj, mcp, counted, tally)
         if error:
             raise error
         return out
+
+    def _allow_open(self):
+        """Whether OPAMI_ON_ERROR=allow may still let a request through. Not when the breaker has been open for more than
+        OPAMI_ALLOW_MAX_SECONDS in a row: a long outage is not left to run unmasked unnoticed, requests are
+        refused until one call to the API succeeds."""
+        if self.breaker.open_for() <= self.allow_max:
+            return True
+        if not self.breaker.reported:
+            self.breaker.reported = True
+            log.error("Opami Protect: the API has been unreachable for more than %d seconds. OPAMI_ON_ERROR=allow no longer "
+                      "applies: requests are refused until a call to the API succeeds.", self.allow_max)
+        return False
 
     @staticmethod
     def _call_id(request_data, logging_obj):

@@ -467,8 +467,12 @@ def with_replies(replies, **opts):
 def detect_once(g, sleep):
     import opami_guardrail as og
     real, og.asyncio.sleep = asyncio.sleep, sleep
+
+    async def one_request():
+        og._reach_marks.set([])  # what apply_guardrail does for each request
+        return await g._detect("Marta Kowalczyk wrote.", {})
     try:
-        return asyncio.run(g._detect("Marta Kowalczyk wrote.", {}))
+        return asyncio.run(one_request())
     except Exception as e:
         return e
     finally:
@@ -1118,37 +1122,64 @@ def test_the_defaults_are_a_short_deadline_and_a_short_connect_timeout_and_every
             raise AssertionError("accepted " + str(bad))
 
 
-def test_the_breaker_opens_after_five_failures_in_a_row_fails_at_once_and_closes_on_a_good_probe():
-    g, waits, sleep = with_replies([Reply(503)] * 5)
+def test_the_breaker_opens_after_five_requests_in_a_row_could_not_reach_the_api_fails_at_once_and_closes_on_a_good_probe():
+    import httpx
+    g, waits, sleep = with_replies([httpx.ConnectError("x")] * 15)         # five requests, three tries each
+    for i in range(4):
+        detect_once(g, sleep)
+        assert g.breaker.opened is None and g.breaker.fails == i + 1
     e = detect_once(g, sleep)
-    assert "paused" in str(e) and len(g.sent) == 5 and g.breaker.opened is not None        # the sixth try never left
+    assert e.opami_unavailable and g.breaker.opened is not None and len(g.sent) == 13       # opened on its first failed try: no second try
     e = detect_once(g, sleep)
-    assert "paused" in str(e) and e.opami_unavailable and len(g.sent) == 5                 # at once: nothing sent
+    assert "paused" in str(e) and e.opami_unavailable and len(g.sent) == 13               # at once: nothing sent
     g.breaker.opened -= 31                                                                 # the pause is over: one probe
-    g.queue.append(Reply(503))
+    g.queue.append(httpx.ConnectError("x"))
     e = detect_once(g, sleep)
-    assert len(g.sent) == 6 and g.breaker.opened is not None and "paused" in str(e)        # it failed: open again, no second try
+    assert len(g.sent) == 14 and g.breaker.opened is not None and "paused" in str(e)       # it failed: open again, no second try
     g.breaker.opened -= 31
-    g.queue += [Reply(200, body=GOOD)] * 2
+    g.queue[:] = [Reply(200, body=GOOD)] * 2
     assert detect_once(g, sleep) == GOOD and g.breaker.opened is None and g.breaker.fails == 0   # a good probe closes it
     assert detect_once(g, sleep) == GOOD
-
-
-def test_the_breaker_counts_only_availability_failures():
-    import httpx
-    g, waits, sleep = with_replies([httpx.ConnectError("x")] * 3 + [Reply(503), Reply(422, body={"error": {"code": "invalid_request"}})])
-    detect_once(g, sleep)                       # three network failures: the call gives up
-    detect_once(g, sleep)                       # a 5xx, then a 4xx: the API is up, the count starts again
-    assert g.breaker.fails == 0 and g.breaker.opened is None
-    g, waits, sleep = with_replies([Reply(429, {"retry-after": "1"})] * 8)          # a 429 is busy, not down: it counts once, when it runs out
+    # a 4xx to the probe says the API is up: it closes the breaker too
+    g.breaker.fails, g.breaker.opened, g.breaker.open_since = 5, g.breaker.opened or 1.0, 1.0
+    g.breaker.opened = -100.0
+    g.queue.append(Reply(422, body={"error": {"code": "invalid_request"}}))
     detect_once(g, sleep)
-    assert g.breaker.fails == 1 and g.breaker.opened is None
-    for code in (401, 402, 403, 413, 422):
-        g, waits, sleep = with_replies([Reply(503)] * 4 + [Reply(code, body={"error": {"code": "x"}})])
-        assert str(code) in str(detect_once(g, sleep)) and g.breaker.fails == 0 and g.breaker.opened is None
-    g, waits, sleep = with_replies([Reply(503)] * 8, breaker="off")                 # off: it never opens
-    e = detect_once(g, sleep)
-    assert len(g.sent) == 8 and g.breaker.opened is None and "busy" in str(e)
+    assert g.breaker.opened is None
+
+
+def test_only_a_connection_that_cannot_be_opened_and_a_5xx_count_toward_the_breaker_once_per_request():
+    import httpx
+    # (d) many failures inside one request count once
+    g, waits, sleep = with_replies([Reply(503)] * 8)
+    detect_once(g, sleep)
+    assert g.breaker.fails == 1 and len(g.sent) == 8
+    g, waits, sleep = with_replies([httpx.ConnectError("x")] * 3)
+    detect_once(g, sleep)
+    assert g.breaker.fails == 1
+    # (c) a read timeout, a write error and a 429 never count, however often
+    for replies in ([httpx.ReadTimeout("t")] * 3, [httpx.WriteTimeout("t")] * 3, [Reply(429, {"retry-after": "1"})] * 8):
+        g, waits, sleep = with_replies(replies * 4)
+        for _ in range(4):
+            g.queue[:] = list(replies)
+            detect_once(g, sleep)
+        assert g.breaker.fails == 0 and g.breaker.opened is None
+    # (f) a tenant that sends oversized or malformed requests cannot open it, and does not reset a count either
+    for code in (400, 401, 402, 403, 413, 422):
+        g, waits, sleep = with_replies([Reply(code, body={"error": {"code": "x"}})] * 20)
+        g.breaker.fails = 3
+        for _ in range(10):
+            assert str(code) in str(detect_once(g, sleep))
+        assert g.breaker.fails == 3 and g.breaker.opened is None
+    g, waits, sleep = with_replies([Reply(200, body={"nothing": 1})] * 10)               # a bad answer body is no failure either
+    for _ in range(10):
+        detect_once(g, sleep)
+    assert g.breaker.opened is None
+    g, waits, sleep = with_replies([Reply(503)] * 8, breaker="off")                      # off: it never opens
+    for _ in range(8):
+        g.queue[:] = [Reply(503)] * 8
+        detect_once(g, sleep)
+    assert g.breaker.opened is None
 
 
 def test_with_on_error_allow_only_an_unavailable_opami_lets_the_request_through_unmasked():
@@ -1242,6 +1273,90 @@ def test_after_a_request_was_let_through_unmasked_the_next_call_masks_everything
     assert sent == ["[PERSON_1] asked for a refund.", "Answer for [PERSON_1].", "[PERSON_2] will call."]
     assert g.sent == history and back == "Tell Henrik Solberg."                  # all three went to the API, none was taken for masked
     assert all("Marta" not in t and "Henrik" not in t for t in sent)
+
+
+def test_with_allow_only_a_real_reachability_failure_goes_through_never_back_pressure_a_429_or_a_read_timeout():
+    import httpx
+    import time
+    req = lambda: {"messages": [], "metadata": {"user_api_key_hash": "k1"}}
+
+    def run(g, texts=("Marta Kowalczyk wrote.",)):
+        try:
+            return quick(lambda: asyncio.run(g.apply_guardrail({"texts": list(texts)}, req(), "request")))
+        except Exception as e:
+            return e
+    # a connection that cannot be opened, a 5xx: through
+    assert run(failing_api(api_plugin(on_error="allow"), fail=lambda b: True))["texts"] == ["Marta Kowalczyk wrote."]
+    g = api_plugin(on_error="allow")
+    g.http.post = lambda *a, **k: _always(Reply(503))
+    assert run(g)["texts"] == ["Marta Kowalczyk wrote."] and next(iter(stats(g).values()))["failed_open"] == 1
+    # (a) waiting for a free slot of this gateway: blocked
+    g = api_plugin(on_error="allow", deadline_seconds=0.05)
+    g.in_flight = asyncio.Semaphore(0)
+    e = run(g)
+    assert "busy" in str(e) and not e.opami_unavailable and next(iter(stats(g).values()))["failed_open"] == 0
+    # (b) a 429 that never ends: blocked
+    g = api_plugin(on_error="allow")
+    g.http.post = lambda *a, **k: _always(Reply(429, {"retry-after": "1"}))
+    e = run(g)
+    assert "busy" in str(e) and not e.opami_unavailable and next(iter(stats(g).values()))["refused"] == 1
+    # a read timeout (a large text the API is slow to answer): blocked, and it does not count
+    g = api_plugin(on_error="allow")
+
+    async def slow(*a, **k):
+        raise httpx.ReadTimeout("slow")
+    g.http.post = slow
+    e = run(g)
+    assert "could not be reached" in str(e) and not e.opami_unavailable and g.breaker.fails == 0
+    # the deadline that runs out after a read timeout is no reachability failure either
+    g = api_plugin(on_error="allow", deadline_seconds=0.3)
+    g.http.post = slow
+    real = asyncio.sleep
+    import opami_guardrail as og
+    og.asyncio.sleep = lambda t, *a: real(0.2)
+    try:
+        e = run(g)
+    finally:
+        og.asyncio.sleep = real
+    assert not e.opami_unavailable
+
+
+async def _always(reply):
+    return reply
+
+
+def test_after_the_breaker_has_been_open_for_allow_max_seconds_allow_blocks_until_a_probe_succeeds():
+    import logging
+    import time
+    import httpx
+    records = []
+
+    class H(logging.Handler):
+        def emit(self, r):
+            records.append((r.levelname, r.getMessage()))
+    logging.getLogger("opami_guardrail").addHandler(H())
+    state = {"down": True}
+    g = failing_api(api_plugin(on_error="allow", allow_max_seconds=300), fail=lambda b: state["down"])
+    req = lambda: {"messages": [], "metadata": {"user_api_key_hash": "k1"}}
+
+    def run(text="Marta Kowalczyk wrote."):
+        try:
+            return quick(lambda: asyncio.run(g.apply_guardrail({"texts": [text]}, req(), "request")))
+        except Exception as e:
+            return e
+    for _ in range(5):
+        assert run()["texts"] == ["Marta Kowalczyk wrote."]          # let through while the outage is young
+    assert g.breaker.opened is not None
+    g.breaker.open_since -= 301                                      # open for more than 300 seconds
+    e = run()
+    assert isinstance(e, Exception) and "paused" in str(e)           # blocked again
+    run()
+    assert len([r for r in records if r[0] == "ERROR"]) == 1 and "300" in [r for r in records if r[0] == "ERROR"][0][1]   # one ERROR line
+    g.breaker.opened -= 31                                           # a probe, and the API is back
+    state["down"] = False
+    assert run()["texts"] == ["[PERSON_1] wrote."] and g.breaker.opened is None
+    state["down"] = True
+    assert run("Henrik Solberg called.")["texts"] == ["Henrik Solberg called."]   # allow works again for a new, short outage
 
 
 if __name__ == "__main__":
