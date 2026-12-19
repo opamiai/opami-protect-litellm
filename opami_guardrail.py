@@ -399,7 +399,8 @@ class _Breaker:
         if not self.on or self.opened is None:
             return False
         now = time.monotonic()
-        if now - max(self.opened, self.probe_at or 0) >= self.pause:  # one probe at a time, a lost probe is replaced
+        since = self.opened if self.probe_at is None else max(self.opened, self.probe_at)
+        if now - since >= self.pause:  # one probe at a time, a lost probe is replaced
             self.probe_at, self.probe_id = now, object()
             _probe_owner.set(self.probe_id)
             return False
@@ -493,7 +494,7 @@ class OpamiProtect(CustomGuardrail):
         self.monitor_on_error = (kwargs.pop("monitor_on_error", None) or env("OPAMI_MONITOR_ON_ERROR") or "allow").lower()
         if self.monitor_on_error not in ("allow", "block"):
             raise ValueError("Opami Protect: OPAMI_MONITOR_ON_ERROR must be allow or block")
-        self.pending_stats, self.rows_seen, self.flusher, self.stats_warned = {}, {}, None, 0.0  # counters not yet written
+        self.pending_stats, self.rows_seen, self.flusher, self.stats_warned = {}, {}, None, None  # counters not yet written; time of the last warning
         self.models, self.models_at = None, None
         self.mcp_seen = OrderedDict()  # id of a request object LiteLLM asked an MCP event about -> (object, event, time)
         self.pending = OrderedDict()  # (LiteLLM call id, caller) -> what this call needs again when its answer comes
@@ -1078,7 +1079,7 @@ class OpamiProtect(CustomGuardrail):
             try:
                 await asyncio.wait_for(self.store.stats_add(day, inc), STATS_TIMEOUT)
             except Exception as e:
-                if time.monotonic() - self.stats_warned > 60:
+                if self.stats_warned is None or time.monotonic() - self.stats_warned > 60:
                     self.stats_warned = time.monotonic()
                     log.warning("Opami Protect: the counters could not be written to the store and were dropped (%s)", type(e).__name__)
 

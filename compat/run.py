@@ -30,10 +30,20 @@ TOOL_CHAT = [{"type": "function", "function": {"name": "send_note", "parameters"
 TOOL_RESP = [{"type": "function", "name": "send_note", "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "note": {"type": "string"}}}}]
 
 
+def free_ports(n):
+    """n different free ports: all are held open until every one is chosen, so the system cannot give the same one twice."""
+    socks = [socket.socket() for _ in range(n)]
+    try:
+        for s in socks:
+            s.bind(("127.0.0.1", 0))
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    return free_ports(1)[0]
 
 
 def wait_for(url, procs, seconds=120):
@@ -56,7 +66,7 @@ class Rig:
         self.mode = mode
         self.procs = []
         self.tmp = tempfile.TemporaryDirectory()
-        self.protect_port, self.model_port, self.proxy_port, self.mcp_port = free_port(), free_port(), free_port(), free_port()
+        self.protect_port, self.model_port, self.proxy_port, self.mcp_port, self.redis_port = free_ports(5)
         self.redis_url = None
         self.mcp_log = Path(self.tmp.name) / "mcp_calls.jsonl"
         self.protect_url = f"http://127.0.0.1:{self.protect_port}"
@@ -77,7 +87,7 @@ class Rig:
                                env={**os.environ, "FAKE_MCP_LOG": str(self.mcp_log)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs += [self.protect, model, mcp]
         if shutil.which("redis-server"):  # a real Redis for the conversations and the counters
-            port = free_port()
+            port = self.redis_port
             self.procs.append(subprocess.Popen([shutil.which("redis-server"), "--port", str(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no"],
                                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             self.redis_url = f"redis://127.0.0.1:{port}/0"
