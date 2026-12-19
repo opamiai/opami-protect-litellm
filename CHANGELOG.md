@@ -2,6 +2,24 @@
 
 ## 0.2.0 - 2026-12-19
 
+Changed defaults:
+
+- `OPAMI_DEADLINE` is now 30 seconds (it was 100). For the old value, set `OPAMI_DEADLINE=100`.
+- A connection to the API that cannot be opened fails after 3 seconds (`OPAMI_CONNECT_TIMEOUT`), separately from the read timeout.
+
+If Opami is slow or down:
+
+- A circuit breaker per process: after 5 failures in a row (network errors, timeouts, 5xx) calls stop for 30 seconds and fail at once, then one call tests the API. `OPAMI_BREAKER=off` turns it off.
+- `OPAMI_ON_ERROR=block|allow` (default `block`). `allow` sends a request unmasked when Opami cannot be reached, only for availability failures, with a warning per request and a `failed_open` counter.
+- Every API call sends `User-Agent: opami-protect-litellm/<version>`.
+
+Review fixes:
+
+- An MCP call is recognised from what LiteLLM does (the MCP event it asks the guardrail about, or the call type of its own log object), not from keys in the request body.
+- The caller is read only from what LiteLLM writes after authentication, never from the top of the request body. Keys are built from length-prefixed parts and identifiers are cleaned and capped.
+
+New in 0.2.0:
+
 - MCP traffic: with `pre_mcp_call` and `post_mcp_call` in `mode`, labels in the arguments of an MCP tool call are put back to the real values before the tool, and the result of the tool is masked before it goes to the model, with the conversation's table when the call names its session. A call that cannot be tied to a conversation gets a table for that call only.
 - Monitor mode (`OPAMI_MODE=monitor`): detects and counts, sends the original text on, restores nothing. `OPAMI_MONITOR_ON_ERROR=allow|block` sets what happens when Opami Protect fails.
 - Counters in both modes: per UTC day, key, model and direction, numbers only, kept 100 days in the store.

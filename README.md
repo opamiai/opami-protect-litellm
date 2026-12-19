@@ -67,7 +67,10 @@ Set these as environment variables on the gateway.
 | `OPAMI_MODEL` | `protect-v1` | The detection model. |
 | `OPAMI_BASE_URL` | `https://api-protect.opami.ai` | The API address. |
 | `OPAMI_CONCURRENCY` | `4` | Calls to the API this gateway process makes at the same time. |
-| `OPAMI_DEADLINE` | `100` | Seconds the calls to the API of one request may take, all together, retries included. Beyond it the request is refused. |
+| `OPAMI_DEADLINE` | `30` | Seconds the calls to the API of one request may take, all together, retries included. Beyond it the request is refused. |
+| `OPAMI_CONNECT_TIMEOUT` | `3` | Seconds to open a connection to the API. |
+| `OPAMI_BREAKER` | `on` | `on` stops calling the API for 30 seconds after 5 failures in a row, then lets one call through to test it. `off` always tries. |
+| `OPAMI_ON_ERROR` | `block` | What protect mode does when Opami cannot be reached. `block` refuses the request. `allow` sends it to the model **unmasked**. See "If Opami is unreachable". |
 | `OPAMI_MODE` | `protect` | `protect` masks and restores. `monitor` detects and counts, and sends the original text on. See "See what leaves first". |
 | `OPAMI_MONITOR_ON_ERROR` | `allow` | Monitor mode only: what to do when Opami Protect fails. `allow` lets the request through, `block` refuses it. |
 | `OPAMI_ATTACHMENTS` | `allow` | What to do with a request that carries a file or an image: `allow` lets it through unchanged, `block` refuses the request. See Limits. |
@@ -111,6 +114,7 @@ Private details found:            2,716, +145% on the period before (1,110)
 Sent for detection:               4,490,000 characters
 Requests refused:                 2
 Errors let through (monitor):     0
+Sent on unmasked, Opami down:     0
 
 Most common types of private data
      1,606  person.name.full
@@ -135,7 +139,8 @@ By direction
   tool_result                        380        380  100.0%     1,140
 
 What masking would have changed
-  Masking would send no more text than this report: the 4,490,000 characters were already sent to Opami Protect for detection. It would have kept 41,100 characters of private data (2,716 details) away from the models.```
+  Masking would send no more text than this report: the 4,490,000 characters were already sent to Opami Protect for detection. It would have kept 41,100 characters of private data (2,716 details) away from the models.
+```
 
 ## MCP tool calls
 
@@ -175,10 +180,22 @@ In memory, each worker has its own labels, so a conversation that moves between 
 
 What Redis receives is encrypted with AES-256-GCM, with a key derived from your Opami API key. Key names are fingerprints. Redis holds no name, no value and no readable text. All workers must use the same Opami API key.
 
+## If Opami is unreachable
+
+By default (`OPAMI_ON_ERROR=block`) a request is refused when Opami Protect cannot be reached, and nothing reaches the model. A request waits at most `OPAMI_DEADLINE` seconds (30 by default) and a connection that cannot be opened fails after `OPAMI_CONNECT_TIMEOUT` seconds (3). After 5 failures in a row the gateway stops calling for 30 seconds and refuses at once, then lets one call through to test the API (`OPAMI_BREAKER=off` turns this off). Only network errors, timeouts and 5xx answers count. An answer such as 401 or 422 means the API is up and does not.
+
+`OPAMI_ON_ERROR=allow` is an explicit choice for gateways where availability matters more than protection. **With `allow`, personal data reaches the model for every request that arrives while Opami cannot be reached.** Use `block` for regulated data.
+
+- It applies only to availability failures: the breaker is open, a network error, a timeout, a 5xx. A bad key (401), no credit (402), a refused key (403), a payload the API will not take (413, 422) and `OPAMI_ATTACHMENTS=block` always refuse, so an expired key does not switch protection off without anyone noticing.
+- The gateway logs one WARNING line per affected request with its LiteLLM call id and no text, and counts it as `failed_open` in the counters (the report shows it as "Sent on unmasked, Opami down").
+- Nothing is restored in the answer of such a request, and its text is not remembered as masked: the next request masks it as new text, also when the application sends it again in the history.
+- It is set on the server only. A request cannot switch it on with its metadata.
+- In monitor mode `OPAMI_MONITOR_ON_ERROR` decides, as before, and `OPAMI_ON_ERROR` is not used.
+
 ## What it does when something goes wrong
 
 - **Opami Protect cannot be reached, or answers with an error:** the request is refused. Nothing reaches the model.
-- **The calls to Opami Protect for one request take longer than `OPAMI_DEADLINE`** (a slow API, many retries, a long queue): the request is refused.
+- **The calls to Opami Protect for one request take longer than `OPAMI_DEADLINE`** (a slow API, many retries, a long queue): the request is refused, or sent unmasked if you chose `OPAMI_ON_ERROR=allow`.
 - **The gateway restarts, or a conversation is idle past its limit (memory mode):** its labels are gone. The next request starts again from `[PERSON_1]`, and its text counts as new.
 - **The model changes or invents a label** (for example `[PERSON_9]` when there is none): that label stays in the answer as it is.
 

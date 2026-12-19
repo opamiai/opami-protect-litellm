@@ -23,7 +23,10 @@ Config (litellm config.yaml):
 
 Environment: OPAMI_API_KEY, OPAMI_BASE_URL, OPAMI_MODEL, OPAMI_EXCLUDE (comma separated),
 OPAMI_REDIS_URL, OPAMI_CONVERSATION_TTL (seconds, default 3600), OPAMI_CONCURRENCY (default 4),
-OPAMI_DEADLINE (seconds all the API calls of one request may take together, default 100),
+OPAMI_DEADLINE (seconds all the API calls of one request may take together, default 30),
+OPAMI_CONNECT_TIMEOUT (seconds to open a connection to the API, default 3), OPAMI_BREAKER (on or off: stop calling
+a dead API for a while, default on), OPAMI_ON_ERROR (block, the default, or allow: what protect mode does when the
+API cannot be reached; allow sends the request to the model unmasked),
 OPAMI_MODE (protect, the default, or monitor: detect and count, send the original text on),
 OPAMI_MONITOR_ON_ERROR (allow, the default, or block: what monitor mode does when Opami Protect fails),
 OPAMI_ATTACHMENTS (allow or block: what to do with files and images, which cannot be masked).
@@ -50,6 +53,7 @@ from email.utils import parsedate_to_datetime
 import httpx
 
 log = logging.getLogger("opami_guardrail")
+USER_AGENT = f"opami-protect-litellm/{__version__}"
 
 DEFAULT_API_BASE = "https://api-protect.opami.ai"
 DEFAULT_MODEL = "protect-v1"
@@ -163,7 +167,7 @@ CONTROL_RX = re.compile(r"[\x00-\x1f\x7f]")
 
 def new_tally():
     """What one call adds to the counters. Numbers only: never a value, never a piece of text."""
-    return {"requests": 0, "flagged": 0, "detections": 0, "chars": 0, "private_chars": 0, "refused": 0, "errors": 0, "types": {}}
+    return {"requests": 0, "flagged": 0, "detections": 0, "chars": 0, "private_chars": 0, "refused": 0, "errors": 0, "failed_open": 0, "types": {}}
 
 
 def merge_rows(rows, inc):
@@ -335,9 +339,44 @@ EVENT_RX = re.compile(r"response\.(\w+)\.(delta|done)")
 MCP_EVENTS = ("pre_mcp_call", "post_mcp_call")
 ENDS = ("response.completed", "response.incomplete", "response.failed")
 CALL_TTL, MAX_CALLS = 300, 10_000
+# ponytail: the circuit breaker opens after this many failures in a row and pauses calls for this many seconds
+BREAKER_FAILURES, BREAKER_PAUSE = 5, 30
+CONNECT_TIMEOUT = 3
 
 _deadline = contextvars.ContextVar("opami_deadline", default=None)
 _tally = contextvars.ContextVar("opami_tally", default=None)  # what the call being handled adds to the counters
+
+
+class _Breaker:
+    """A circuit breaker for the Opami API, one per gateway process. After `limit` failures in a row it opens: calls
+    fail at once, without waiting, for `pause` seconds. Then one call is let through as a probe: if it works the
+    breaker closes, if it fails it opens again. Only availability failures count (network errors, timeouts, 5xx and
+    a 429 that used up its wait). An answer of 4xx means the API is up and resets the count."""
+
+    def __init__(self, on=True, limit=BREAKER_FAILURES, pause=BREAKER_PAUSE):
+        self.on, self.limit, self.pause = on, limit, pause
+        self.fails, self.opened, self.probe_at = 0, None, None
+
+    def blocked(self):
+        if not self.on or self.opened is None:
+            return False
+        now = time.monotonic()
+        if now - max(self.opened, self.probe_at or 0) >= self.pause:  # one probe at a time, a lost probe is replaced
+            self.probe_at = now
+            return False
+        return True
+
+    def ok(self):
+        if self.opened is not None:
+            log.warning("Opami Protect: the API answers again, calls resume")
+        self.fails, self.opened, self.probe_at = 0, None, None
+
+    def fail(self):
+        self.fails += 1
+        if self.on and (self.probe_at is not None or self.fails >= self.limit):
+            if self.probe_at is None:
+                log.warning("Opami Protect: %d calls to the API failed in a row; calls are paused for %d seconds", self.fails, self.pause)
+            self.opened, self.probe_at = time.monotonic(), None
 
 
 class _Ident:
@@ -363,12 +402,22 @@ class OpamiProtect(CustomGuardrail):
         self.exclude = [x.strip() for x in exclude.split(",") if x.strip()] if isinstance(exclude, str) else exclude
         ttl = float(kwargs.pop("conversation_ttl_seconds", None) or env("OPAMI_CONVERSATION_TTL") or 3600)
         # the longest time the calls to the API of one request may take, all of them together
-        self.deadline = float(kwargs.pop("deadline_seconds", None) or env("OPAMI_DEADLINE") or 100)
+        self.deadline = float(kwargs.pop("deadline_seconds", None) or env("OPAMI_DEADLINE") or 30)
+        self.connect_timeout = float(kwargs.pop("connect_timeout", None) or env("OPAMI_CONNECT_TIMEOUT") or CONNECT_TIMEOUT)
+        breaker = (kwargs.pop("breaker", None) or env("OPAMI_BREAKER") or "on").lower()
+        if breaker not in ("on", "off"):
+            raise ValueError("Opami Protect: OPAMI_BREAKER must be on or off")
+        self.breaker = _Breaker(breaker == "on")
+        # what protect mode does when the API cannot be reached (not when it refuses: a bad key, no credit, a
+        # payload it will not take). "allow" sends the request to the model unmasked. Server configuration only.
+        self.on_error = (kwargs.pop("on_error", None) or env("OPAMI_ON_ERROR") or "block").lower()
+        if self.on_error not in ("block", "allow"):
+            raise ValueError("Opami Protect: OPAMI_ON_ERROR must be block or allow")
         redis_url = kwargs.pop("redis_url", None) or env("OPAMI_REDIS_URL")
         self.secret = self.api_key.encode()
         self.store = (RedisStore(redis_url, ttl, self.secret, lock_timeout=self.deadline + 30) if redis_url
                       else MemoryStore(ttl))
-        self.http = httpx.AsyncClient(timeout=60)
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=self.connect_timeout))
         # the API runs a few detections per account at a time; one conversation's calls stay in order
         self.in_flight = asyncio.Semaphore(int(env("OPAMI_CONCURRENCY") or 4))
         # files and images are not text: the plugin cannot mask them. "allow" lets them through as they
@@ -382,8 +431,8 @@ class OpamiProtect(CustomGuardrail):
             raise ValueError("Opami Protect: OPAMI_MODE must be protect or monitor")
         self.monitor = self.mode == "monitor"
         # what monitor mode does when Opami Protect fails: monitoring must not take a gateway down, so it lets the request through
-        self.on_error = (kwargs.pop("monitor_on_error", None) or env("OPAMI_MONITOR_ON_ERROR") or "allow").lower()
-        if self.on_error not in ("allow", "block"):
+        self.monitor_on_error = (kwargs.pop("monitor_on_error", None) or env("OPAMI_MONITOR_ON_ERROR") or "allow").lower()
+        if self.monitor_on_error not in ("allow", "block"):
             raise ValueError("Opami Protect: OPAMI_MONITOR_ON_ERROR must be allow or block")
         self.mcp_seen = OrderedDict()  # id of a request object LiteLLM asked an MCP event about -> (object, event, time)
         self.pending = OrderedDict()  # (LiteLLM call id, caller) -> what this call needs again when its answer comes
@@ -399,11 +448,12 @@ class OpamiProtect(CustomGuardrail):
 
     # -- helpers
 
-    def _refuse(self, reason):
+    def _refuse(self, reason, unavailable=False):
         msg = f"Opami Protect: {reason}; the request was not sent"
         exc = (RuntimeError(msg) if GuardrailRaisedException is None else
                GuardrailRaisedException(guardrail_name=getattr(self, "guardrail_name", "opami-protect"), message=msg))
         exc.opami_refusal = True  # the plugin's own decision, not a bug: it is counted, and monitor mode may let it through
+        exc.opami_unavailable = unavailable  # Opami could not be reached in time: the one kind of failure OPAMI_ON_ERROR=allow may pass
         return exc
 
     def _key(self, *parts):
@@ -568,29 +618,43 @@ class OpamiProtect(CustomGuardrail):
         body = {"model": self.model, "text": text, "output": "placeholders", "labels": table or {}}
         if self.exclude:
             body["exclude"] = self.exclude
-        headers = {"Authorization": f"Bearer {self.api_key}"}
+        headers = {"Authorization": f"Bearer {self.api_key}", "User-Agent": USER_AGENT}
         until = _deadline.get() or time.monotonic() + self.deadline
+        last = {"status": None}
 
         def left():
             if until - time.monotonic() <= 0:
-                raise self._refuse("the API did not answer in the time allowed for one request")
+                if last["status"] == 429:
+                    self.breaker.fail()  # the wait it asked for used up the time
+                raise self._refuse("the API did not answer in the time allowed for one request", unavailable=True)
             return until - time.monotonic()
 
+        def gate():
+            if self.breaker.blocked():
+                raise self._refuse("the API has not been answering and calls are paused for a short while", unavailable=True)
+
+        gate()
         wait = left()
         try:
             await asyncio.wait_for(self.in_flight.acquire(), wait)
         except asyncio.TimeoutError:
-            raise self._refuse("the API is busy")
+            raise self._refuse("the API is busy", unavailable=True)
         try:
             for attempt in range(8):
+                if attempt:  # the first try passed the gate above; a probe must not be stopped by its own gate
+                    gate()
                 try:
-                    r = await self.http.post(self.api_base + "/v1/detect", json=body, headers=headers, timeout=min(60, left()))
+                    r = await self.http.post(self.api_base + "/v1/detect", json=body, headers=headers,
+                                             timeout=httpx.Timeout(min(60, left()), connect=min(self.connect_timeout, left())))
                 except httpx.HTTPError as e:
+                    self.breaker.fail()
                     if attempt < 2:
                         await asyncio.sleep(min(0.5, left()))
                         continue
-                    raise self._refuse(f"the API could not be reached ({type(e).__name__})")
+                    raise self._refuse(f"the API could not be reached ({type(e).__name__})", unavailable=True)
+                last["status"] = r.status_code
                 if r.status_code == 200:
+                    self.breaker.ok()
                     try:
                         data = r.json()
                     except ValueError:
@@ -599,9 +663,14 @@ class OpamiProtect(CustomGuardrail):
                         raise self._refuse("the API did not return a label table")
                     self._count(text, data)
                     return data
-                if r.status_code == 429 or r.status_code >= 500:
+                if r.status_code == 429:  # busy, not down: the wait it asks for is kept, and counts only when it runs out
                     await asyncio.sleep(min(self._wait(r, attempt), left()))
                     continue
+                if r.status_code >= 500:
+                    self.breaker.fail()
+                    await asyncio.sleep(min(self._wait(r, attempt), left()))
+                    continue
+                self.breaker.ok()  # a 4xx is an answer: the API is up. 401, 402, 403, 413, 422 never fail open
                 try:
                     code = (r.json().get("error") or {}).get("code") if "json" in r.headers.get("content-type", "") else ""
                 except (ValueError, AttributeError):
@@ -609,7 +678,9 @@ class OpamiProtect(CustomGuardrail):
                 raise self._refuse(f"the API answered {r.status_code} {code}".strip())
         finally:
             self.in_flight.release()
-        raise self._refuse("the API is busy")
+        if last["status"] == 429:
+            self.breaker.fail()
+        raise self._refuse("the API is busy", unavailable=True)
 
     @staticmethod
     def _count(text, data):
@@ -727,13 +798,24 @@ class OpamiProtect(CustomGuardrail):
         mcp = self._is_mcp(request_data, logging_obj)
         counted = (input_type == "request") != mcp  # a request, or the result of an MCP tool
         tally, error = new_tally(), None
+        # a copy to go back to: a failed call may have masked some of the strings before it failed
+        before = copy.deepcopy(inputs) if self.on_error == "allow" and not self.monitor else None
         token = _tally.set(tally)
         try:
             out = await self._apply(inputs, request_data, input_type, logging_obj, mcp)
         except Exception as e:
-            if self.monitor and self.on_error == "allow":
+            if self.monitor and self.monitor_on_error == "allow":
                 log.warning("Opami Protect: the request was let through after an error (%s): monitor mode does not stop traffic", type(e).__name__)
                 tally["errors"] += 1
+                out = inputs
+            elif before is not None and getattr(e, "opami_unavailable", False):
+                # OPAMI_ON_ERROR=allow, and Opami could not be reached: the original goes on, unmasked. No state
+                # was kept for this call, so nothing is restored in its answer, and nothing it sent counts as masked.
+                log.warning("Opami Protect: the request %s was sent unmasked, Opami could not be reached (%s)",
+                            self._call_id(request_data, logging_obj), type(e).__name__)
+                inputs.clear()
+                inputs.update(before)
+                tally["failed_open"] += 1
                 out = inputs
             elif getattr(e, "opami_refusal", False):
                 tally["refused"] += 1
@@ -747,9 +829,13 @@ class OpamiProtect(CustomGuardrail):
             raise error
         return out
 
+    @staticmethod
+    def _call_id(request_data, logging_obj):
+        return str(request_data.get("litellm_call_id") or getattr(logging_obj, "litellm_call_id", None) or "unknown")
+
     async def _record(self, request_data, logging_obj, mcp, counted, tally):
         """Adds this call to today's counters: per key, model and direction. Counts only."""
-        if not (counted or tally["refused"] or tally["errors"]):
+        if not (counted or tally["refused"] or tally["errors"] or tally["failed_open"]):
             return
         try:
             tally["requests"], tally["flagged"] = int(counted), int(counted and tally["detections"] > 0)
@@ -1120,6 +1206,7 @@ def render_text(rep):
     lines.append(f"Sent for detection:               {cur['chars']:,} characters")
     lines.append(f"Requests refused:                 {cur['refused']:,}")
     lines.append(f"Errors let through (monitor):     {cur['errors']:,}")
+    lines.append(f"Sent on unmasked, Opami down:     {cur['failed_open']:,}")
     lines += ["", "Most common types of private data"]
     kinds = sorted(cur["types"].items(), key=lambda kv: -kv[1])[:10]
     lines += [f"  {n:>8,}  {kind}" for kind, n in kinds] or ["  none found"]

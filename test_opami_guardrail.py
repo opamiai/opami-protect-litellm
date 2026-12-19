@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
 os.environ.setdefault("OPAMI_API_KEY", "opk_test")
-from opami_guardrail import OpamiProtect, holdback, restore, split_text, values_of
+from opami_guardrail import OpamiProtect, __version__, holdback, restore, split_text, values_of
 
 NAMES = {"Marta Kowalczyk": "person.name.full", "Henrik Solberg": "person.name.full", "marta@example.com": "contact.email"}
 WORD = {"person.name.full": "PERSON", "contact.email": "EMAIL"}
@@ -447,7 +447,7 @@ def with_replies(replies, **opts):
     """A plugin whose HTTP client answers with `replies` in turn, and the seconds it was asked to sleep."""
     g = OpamiProtect(api_key="opk_test", **opts)
     g.sent, waits = [], []
-    queue = list(replies)
+    queue = g.queue = list(replies)
 
     async def post(url, json=None, headers=None, timeout=None):
         g.sent.append(json)
@@ -721,7 +721,7 @@ def test_the_redis_store_encrypts_sets_a_ttl_and_handles_its_lock():
         assert "busy" in str(e)
     else:
         raise AssertionError("not refused")
-    assert plugin().deadline == 100 and RedisStore(None, 1, b"k", client=r).lock_timeout > plugin().deadline
+    assert plugin().deadline == 30 and RedisStore(None, 1, b"k", client=r).lock_timeout > plugin().deadline
 
 
 # ---- MCP tool calls
@@ -982,7 +982,7 @@ def test_refusals_and_errors_are_counted_and_each_error_setting_does_what_it_say
             pass
         else:
             raise AssertionError("accepted " + str(bad))
-    assert OpamiProtect(api_key="opk_test").mode == "protect" and OpamiProtect(api_key="opk_test").on_error == "allow"
+    assert OpamiProtect(api_key="opk_test").mode == "protect" and OpamiProtect(api_key="opk_test").monitor_on_error == "allow"
 
 
 def test_the_counters_are_kept_100_days_in_memory_and_in_redis_encrypted():
@@ -1069,6 +1069,179 @@ def test_the_report_command_needs_redis_and_reads_the_counters_from_it():
         for k, v in env.items():
             if v is not None:
                 os.environ[k] = v
+
+
+# ---- when Opami is slow or down
+
+def failing_api(g, fail=lambda body: False, status=None):
+    """`g`'s API as a stub that fails (or answers `status`) while `fail(body)` says so."""
+    import httpx
+    up = fake_api_post(g).http.post
+    g.attempts = []
+
+    async def post(url, json=None, headers=None, timeout=None):
+        g.attempts.append((headers, timeout))
+        if fail(json):
+            if status:
+                return Reply(status, body={"error": {"code": "x"}})
+            raise httpx.ConnectError("down")
+        return await up(url, json=json, headers=headers, timeout=timeout)
+    g.http.post = post
+    return g
+
+
+def quick(fn):
+    """Runs `fn` with asyncio.sleep made instant, and gives back what it returned."""
+    import opami_guardrail as og
+    real, og.asyncio.sleep = asyncio.sleep, (lambda t, *a: real(0))
+    try:
+        return fn()
+    finally:
+        og.asyncio.sleep = real
+
+
+def test_the_defaults_are_a_short_deadline_and_a_short_connect_timeout_and_every_call_names_the_plugin():
+    g = OpamiProtect(api_key="opk_test")
+    assert g.deadline == 30 and g.connect_timeout == 3 and g.breaker.on and g.on_error == "block"
+    assert OpamiProtect(api_key="opk_test", deadline_seconds=100).deadline == 100          # the old value, one setting away
+    failing_api(g)
+    asyncio.run(g._detect("Marta Kowalczyk wrote.", {}))
+    headers, timeout = g.attempts[0]
+    assert headers == {"Authorization": "Bearer opk_test", "User-Agent": f"opami-protect-litellm/{__version__}"}
+    assert timeout.connect == 3 and 0 < timeout.read <= 30
+    for bad in ({"on_error": "maybe"}, {"breaker": "sometimes"}):
+        try:
+            OpamiProtect(api_key="opk_test", **bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted " + str(bad))
+
+
+def test_the_breaker_opens_after_five_failures_in_a_row_fails_at_once_and_closes_on_a_good_probe():
+    g, waits, sleep = with_replies([Reply(503)] * 5)
+    e = detect_once(g, sleep)
+    assert "paused" in str(e) and len(g.sent) == 5 and g.breaker.opened is not None        # the sixth try never left
+    e = detect_once(g, sleep)
+    assert "paused" in str(e) and e.opami_unavailable and len(g.sent) == 5                 # at once: nothing sent
+    g.breaker.opened -= 31                                                                 # the pause is over: one probe
+    g.queue.append(Reply(503))
+    e = detect_once(g, sleep)
+    assert len(g.sent) == 6 and g.breaker.opened is not None and "paused" in str(e)        # it failed: open again, no second try
+    g.breaker.opened -= 31
+    g.queue += [Reply(200, body=GOOD)] * 2
+    assert detect_once(g, sleep) == GOOD and g.breaker.opened is None and g.breaker.fails == 0   # a good probe closes it
+    assert detect_once(g, sleep) == GOOD
+
+
+def test_the_breaker_counts_only_availability_failures():
+    import httpx
+    g, waits, sleep = with_replies([httpx.ConnectError("x")] * 3 + [Reply(503), Reply(422, body={"error": {"code": "invalid_request"}})])
+    detect_once(g, sleep)                       # three network failures: the call gives up
+    detect_once(g, sleep)                       # a 5xx, then a 4xx: the API is up, the count starts again
+    assert g.breaker.fails == 0 and g.breaker.opened is None
+    g, waits, sleep = with_replies([Reply(429, {"retry-after": "1"})] * 8)          # a 429 is busy, not down: it counts once, when it runs out
+    detect_once(g, sleep)
+    assert g.breaker.fails == 1 and g.breaker.opened is None
+    for code in (401, 402, 403, 413, 422):
+        g, waits, sleep = with_replies([Reply(503)] * 4 + [Reply(code, body={"error": {"code": "x"}})])
+        assert str(code) in str(detect_once(g, sleep)) and g.breaker.fails == 0 and g.breaker.opened is None
+    g, waits, sleep = with_replies([Reply(503)] * 8, breaker="off")                 # off: it never opens
+    e = detect_once(g, sleep)
+    assert len(g.sent) == 8 and g.breaker.opened is None and "busy" in str(e)
+
+
+def test_with_on_error_allow_only_an_unavailable_opami_lets_the_request_through_unmasked():
+    import logging
+    records = []
+
+    class H(logging.Handler):
+        def emit(self, r):
+            records.append(r.getMessage())
+    logging.getLogger("opami_guardrail").addHandler(H())
+    g = failing_api(api_plugin(on_error="allow"), fail=lambda body: True)
+    tc = {"function": {"name": "f", "arguments": json.dumps({"to": "Henrik Solberg"})}}
+    req = {"messages": [], "metadata": {"user_api_key_hash": "k1"}, "litellm_call_id": "call-77", "model": "m"}
+    out = quick(lambda: asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."], "tool_calls": [tc]}, req, "request")))
+    assert out["texts"] == ["Marta Kowalczyk wrote."] and json.loads(out["tool_calls"][0]["function"]["arguments"]) == {"to": "Henrik Solberg"}
+    warn = [r for r in records if "sent unmasked" in r]
+    assert len(warn) == 1 and "call-77" in warn[0] and "Marta" not in warn[0] and "Henrik" not in warn[0]
+    assert next(iter(stats(g).values()))["failed_open"] == 1 and next(iter(stats(g).values()))["refused"] == 0
+    # nothing of this call is kept, so nothing is restored in its answer
+    back = asyncio.run(g.apply_guardrail({"texts": ["Call [PERSON_1]."]}, req, "response"))
+    assert back["texts"] == ["Call [PERSON_1]."] and not g.store.data
+    # a request that fails after masking some of its strings goes on whole and original
+    g = failing_api(api_plugin(on_error="allow"), fail=lambda body: "Henrik" in body["text"])
+    out = quick(lambda: asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."], "tool_calls": [tc]}, dict(req), "request")))
+    assert out["texts"] == ["Marta Kowalczyk wrote."] and json.loads(out["tool_calls"][0]["function"]["arguments"]) == {"to": "Henrik Solberg"}
+
+
+def test_an_answer_that_is_not_about_availability_blocks_even_with_on_error_allow():
+    for status in (401, 402, 403, 413, 422):
+        g = failing_api(api_plugin(on_error="allow"), fail=lambda body: True, status=status)
+        req = {"messages": [], "metadata": {"user_api_key_hash": "k1"}}
+        try:
+            quick(lambda: asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, req, "request")))
+        except Exception as e:
+            assert str(status) in str(e) and len(g.attempts) == 1
+        else:
+            raise AssertionError(f"{status} let the request through")
+        assert next(iter(stats(g).values()))["refused"] == 1 and next(iter(stats(g).values()))["failed_open"] == 0
+    # a payload the plugin cannot use, and a file or an image under OPAMI_ATTACHMENTS=block
+    g = api_plugin(on_error="allow")
+    g.http.post = (lambda *a, **k: _bad_body())
+    try:
+        asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, {"messages": [], "metadata": {"user_api_key_hash": "k1"}}, "request"))
+    except Exception as e:
+        assert "label table" in str(e)
+    else:
+        raise AssertionError("a bad answer let the request through")
+    g = api_plugin(on_error="allow", attachments="block")
+    img = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}], "metadata": {"user_api_key_hash": "k1"}}
+    for call_it in (lambda: asyncio.run(g.apply_guardrail({"texts": ["hi there"]}, img, "request")),
+                    lambda: asyncio.run(g.async_scan_request_attachments(data=img, call_type="completion"))):
+        try:
+            call_it()
+        except Exception as e:
+            assert "file or an image" in str(e)
+        else:
+            raise AssertionError("an attachment got through")
+    # the setting is the server's: a request cannot switch it on, and monitor mode keeps its own setting
+    g = failing_api(api_plugin(), fail=lambda body: True)
+    req = {"messages": [], "metadata": {"user_api_key_hash": "k1", "opami_on_error": "allow", "on_error": "allow"}, "on_error": "allow", "opami_on_error": "allow"}
+    try:
+        quick(lambda: asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, req, "request")))
+    except Exception as e:
+        assert "could not be reached" in str(e)
+    else:
+        raise AssertionError("a request switched OPAMI_ON_ERROR on")
+    g = failing_api(api_plugin(mode_of_work="monitor", on_error="allow", monitor_on_error="block"), fail=lambda body: True)
+    try:
+        quick(lambda: asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, {"messages": [], "metadata": {"user_api_key_hash": "k1"}}, "request")))
+    except Exception as e:
+        assert "could not be reached" in str(e)
+    else:
+        raise AssertionError("monitor mode used OPAMI_ON_ERROR")
+
+
+async def _bad_body():
+    return Reply(200, body={"nothing": 1})
+
+
+def test_after_a_request_was_let_through_unmasked_the_next_call_masks_everything_including_its_text_in_history():
+    state = {"down": True}
+    g = failing_api(api_plugin(on_error="allow"), fail=lambda body: state["down"])
+    meta = {"user_api_key_hash": "k1"}
+    first = "Marta Kowalczyk asked for a refund."
+    sent, back = quick(lambda: call(g, [first], lambda t: "Answer for Marta Kowalczyk.", meta=meta))
+    assert sent == [first] and back == "Answer for Marta Kowalczyk."           # it went unmasked, and nothing was restored or kept
+    assert not g.sent and not g.store.data
+    state["down"] = False
+    history = [first, "Answer for Marta Kowalczyk.", "Henrik Solberg will call."]       # the app sends the whole turn again
+    sent, back = call(g, history, lambda t: "Tell [PERSON_2].", meta=meta)
+    assert sent == ["[PERSON_1] asked for a refund.", "Answer for [PERSON_1].", "[PERSON_2] will call."]
+    assert g.sent == history and back == "Tell Henrik Solberg."                  # all three went to the API, none was taken for masked
+    assert all("Marta" not in t and "Henrik" not in t for t in sent)
 
 
 if __name__ == "__main__":
