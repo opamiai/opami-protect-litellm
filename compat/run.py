@@ -513,6 +513,14 @@ def run_mcp(rig, results):
         if [g["name"] for g in tool_calls_seen(rig)[n_tool:]] != ["[PERSON_9]"]:
             return f"the tool received {tool_calls_seen(rig)[n_tool:]}"
 
+    def resource_text():
+        """The text of an embedded resource is text: it is masked before the model, with the conversation's labels."""
+        r = mcp_call(rig, http, {}, session, name="get_note")
+        body = json.dumps(r.json())
+        if r.status_code != 200 or "Henrik" in body or "[PERSON_" not in body:
+            return f"status {r.status_code}: {body[:240]}"
+
+    check("the text of an embedded resource in a result is masked", resource_text)
     check("a chat or Responses body that claims to be an MCP call is still masked", forged_flags)
     check("an image in a tool result is removed with OPAMI_ATTACHMENTS=block", image_in_result)
     check("a label that was never shown to the model is not restored in a tool call", hidden_label_stays)

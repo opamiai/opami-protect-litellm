@@ -45,6 +45,7 @@ import os
 import re
 import sys
 import time
+import weakref
 from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -367,7 +368,7 @@ STREAMED = {"output_text": "text", "function_call_arguments": "arguments", "reas
 EVENT_RX = re.compile(r"response\.(\w+)\.(delta|done)")
 MCP_EVENTS = ("pre_mcp_call", "post_mcp_call")
 ENDS = ("response.completed", "response.incomplete", "response.failed")
-CALL_TTL, MAX_CALLS = 300, 10_000
+CALL_TTL, MAX_CALLS, SEEN_TTL, HEALTH_TTL, HEALTH_TIMEOUT = 300, 10_000, 60, 5, 2
 # ponytail: the circuit breaker opens after this many failures in a row and pauses calls for this many seconds
 BREAKER_FAILURES, BREAKER_PAUSE = 5, 30
 CONNECT_TIMEOUT = 3
@@ -462,12 +463,15 @@ class OpamiProtect(CustomGuardrail):
         if breaker not in ("on", "off"):
             raise ValueError("Opami Protect: OPAMI_BREAKER must be on or off")
         self.breaker = _Breaker(breaker == "on")
+        self.health, self.health_at = True, None  # the last answer of the health request, and when it was got
         # what protect mode does when the API cannot be reached (not when it refuses: a bad key, no credit, a
         # payload it will not take). "allow" sends the request to the model unmasked. Server configuration only.
         self.allow_max = float(kwargs.pop("allow_max_seconds", None) or env("OPAMI_ALLOW_MAX_SECONDS") or 300)
         self.on_error = (kwargs.pop("on_error", None) or env("OPAMI_ON_ERROR") or "block").lower()
         if self.on_error not in ("block", "allow"):
             raise ValueError("Opami Protect: OPAMI_ON_ERROR must be block or allow")
+        if self.on_error == "allow" and breaker == "off":  # the breaker is what bounds how long allow may run
+            raise ValueError("Opami Protect: OPAMI_ON_ERROR=allow needs OPAMI_BREAKER=on: the breaker times the outage that OPAMI_ALLOW_MAX_SECONDS limits")
         redis_url = kwargs.pop("redis_url", None) or env("OPAMI_REDIS_URL")
         self.secret = self.api_key.encode()
         self.store = (RedisStore(redis_url, ttl, self.secret, lock_timeout=self.deadline + 30) if redis_url
@@ -610,7 +614,8 @@ class OpamiProtect(CustomGuardrail):
         return found or None
 
     def _tag(self, ident):
-        return self._key("i", ident.owner, ident.who)
+        # the mode is part of it: what monitor mode wrote is never read in protect mode, and the other way round
+        return self._key("i", ident.owner, ident.who, self.mode)
 
     def _mine(self, record, ident):
         """`record` when this caller wrote it."""
@@ -723,11 +728,29 @@ class OpamiProtect(CustomGuardrail):
             marks.append(1)
         self.breaker.fail()
 
+    async def _api_down(self):
+        """Whether the API itself is down, asked with a request that carries no content: GET /readyz, no key, a short
+        timeout, the answer kept for a few seconds so it cannot be used to hammer the API. A 5xx or a connection error on a
+        detection call counts as "unreachable" only when this fails too: otherwise it is about that call's own content, and
+        one tenant could otherwise switch masking off for the others (OPAMI_ON_ERROR=allow) with content that makes the API fail."""
+        now = time.monotonic()
+        if self.health_at is not None and now - self.health_at < HEALTH_TTL:
+            return not self.health
+        try:
+            r = await self.http.get(self.api_base + "/readyz", headers={"User-Agent": USER_AGENT},
+                                    timeout=httpx.Timeout(HEALTH_TIMEOUT, connect=min(self.connect_timeout, HEALTH_TIMEOUT)))
+            self.health = 200 <= r.status_code < 300
+        except Exception:
+            self.health = False
+        self.health_at = time.monotonic()
+        return not self.health
+
     async def _detect(self, text, table):
         """One call: the new text and the conversation's table in, the masked text and the updated table out.
-        A refusal it raises is marked `unavailable` only when the API could not be reached (a connection that
-        cannot be opened, a 5xx, or the breaker open for that). A 429, a read timeout, waiting for a free slot of
-        this gateway and every 4xx are refusals that OPAMI_ON_ERROR=allow never turns into "send it unmasked"."""
+        A refusal it raises is marked `unavailable` only when the API itself could not be reached (a connection that
+        cannot be opened or a 5xx, and a health request that fails too), or when the breaker is open for that. A 5xx the
+        health request does not confirm, a 429, a read timeout, waiting for a free slot of this gateway and every 4xx are
+        refusals that OPAMI_ON_ERROR=allow never turns into "send it unmasked"."""
         body = {"model": self.model, "text": text, "output": "placeholders", "labels": table or {}}
         if self.exclude:
             body["exclude"] = self.exclude
@@ -752,13 +775,13 @@ class OpamiProtect(CustomGuardrail):
             raise self._refuse("the API is busy")  # this gateway's own limit, not a failure of the API
         try:
             for attempt in range(8):
-                if attempt:  # the first try passed the gate above; a probe must not be stopped by its own gate
+                if attempt and not self.breaker.owns_probe():  # a probe's own retries are not stopped by its own gate
                     gate()
                 try:
                     r = await self.http.post(self.api_base + "/v1/detect", json=body, headers=headers,
                                              timeout=httpx.Timeout(min(60, left()), connect=min(self.connect_timeout, left())))
                 except httpx.HTTPError as e:
-                    unreachable = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
+                    unreachable = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)) and await self._api_down()
                     last["unreachable"] = unreachable
                     if unreachable:
                         self._reach_failed()
@@ -766,21 +789,25 @@ class OpamiProtect(CustomGuardrail):
                         await asyncio.sleep(min(0.5, left()))
                         continue
                     raise self._refuse(f"the API could not be reached ({type(e).__name__})", unavailable=unreachable)
-                last["status"], last["unreachable"] = r.status_code, r.status_code >= 500
+                last["status"], last["unreachable"] = r.status_code, False
                 if r.status_code == 200:
-                    self.breaker.ok()
                     try:
                         data = r.json()
                     except ValueError:
                         data = None
                     if not isinstance(data, dict) or not isinstance(data.get("labels"), dict) or not isinstance(data.get("placeholder_text"), str):
                         raise self._refuse("the API did not return a label table")
+                    self.breaker.ok()
                     self._count(text, data)
                     return data
-                if r.status_code == 429:  # busy, not down: it moves nothing
+                if r.status_code == 429:  # busy, not down: it moves nothing. A probe that gets one stays the probe
+                    self.breaker.release()
                     await asyncio.sleep(min(self._wait(r, attempt), left()))
                     continue
                 if r.status_code >= 500:
+                    if not await self._api_down():  # the API is up: this answer is about this call's own content
+                        raise self._refuse(f"the API answered {r.status_code}")
+                    last["unreachable"] = True
                     self._reach_failed()
                     await asyncio.sleep(min(self._wait(r, attempt), left()))
                     continue
@@ -792,7 +819,7 @@ class OpamiProtect(CustomGuardrail):
                 raise self._refuse(f"the API answered {r.status_code} {code}".strip())
         finally:
             self.in_flight.release()
-        raise self._refuse("the API is busy", unavailable=last["status"] is not None and last["status"] >= 500)
+        raise self._refuse("the API is busy", unavailable=last["unreachable"])
 
     @staticmethod
     def _count(text, data):
@@ -821,7 +848,8 @@ class OpamiProtect(CustomGuardrail):
                 out.append(t)
                 continue
             fp = self._fp(t)
-            if fp not in memory["msgs"]:
+            # not seen; in protect mode also: seen only by monitor mode, which keeps no masked text (None)
+            if (fp not in memory["msgs"]) if not keep else (memory["msgs"].get(fp) is None):
                 pieces = []
                 for piece in split_text(t):
                     if piece.strip():
@@ -830,7 +858,7 @@ class OpamiProtect(CustomGuardrail):
                             memory["table"] = data["labels"]
                         piece = data["placeholder_text"]
                     pieces.append(piece)
-                memory["msgs"][fp] = "".join(pieces) if keep else ""
+                memory["msgs"][fp] = "".join(pieces) if keep else None  # None: seen, with no masked text to give back
             masked = memory["msgs"][fp] if keep else t
             shown.update(set(LABEL_RX.findall(masked)) - set(LABEL_RX.findall(t)))
             shown.update((memory.get("own") or {}).get(fp, ()))  # a tool result this plugin masked: the labels it issued for it
@@ -893,15 +921,22 @@ class OpamiProtect(CustomGuardrail):
         event = str(getattr(event_type, "value", event_type))
         if event in MCP_EVENTS and isinstance(data, dict):
             now = time.monotonic()
-            while self.mcp_seen and (now - next(iter(self.mcp_seen.values()))[2] > CALL_TTL or len(self.mcp_seen) >= MAX_CALLS):
+            self._sweep_seen(now)
+            while len(self.mcp_seen) >= MAX_CALLS:
                 self.mcp_seen.popitem(last=False)
             self.mcp_seen[id(data)] = (data, event, now)  # holds the object, so its id cannot be reused meanwhile
         return ok
+
+    def _sweep_seen(self, now):
+        """Drops the request objects noted for an MCP event that is more than SEEN_TTL old: they hold arguments and headers."""
+        while self.mcp_seen and now - next(iter(self.mcp_seen.values()))[2] > SEEN_TTL:
+            self.mcp_seen.popitem(last=False)
 
     def _is_mcp(self, request_data, logging_obj):
         """Whether LiteLLM is asking about an MCP tool call (its arguments, or its result). Decided from what
         the proxy did: the MCP event it asked should_run_guardrail about for this very request object, or the
         call type of the log object LiteLLM made for the call. Never from keys of the request body, which a client writes."""
+        self._sweep_seen(time.monotonic())
         seen = self.mcp_seen.get(id(request_data))
         if seen and seen[0] is request_data:
             return True
@@ -1010,15 +1045,31 @@ class OpamiProtect(CustomGuardrail):
     def _ensure_flusher(self):
         loop = asyncio.get_running_loop()
         if self.flusher is None or self.flusher.done() or self.flusher.get_loop() is not loop:
-            self.flusher = loop.create_task(self._flush_loop())
+            self.flusher = loop.create_task(OpamiProtect._flush_loop(weakref.ref(self)))
 
-    async def _flush_loop(self):
+    @staticmethod
+    async def _flush_loop(ref):
+        """Writes the counters every few seconds. It holds the guardrail only weakly: when a reload replaces the guardrail, the old
+        one goes away and this task ends with it."""
         try:
-            while True:
+            while ref() is not None:
                 await asyncio.sleep(STATS_FLUSH)
-                await self.flush_stats()
+                if ref() is None:
+                    return
+                await ref().flush_stats()
         except asyncio.CancelledError:  # the gateway is shutting down: one last write
-            await self.flush_stats()
+            if ref() is not None:
+                await ref().flush_stats()
+
+    async def close(self):
+        """Stops the background writer and writes what it still holds."""
+        if self.flusher is not None and not self.flusher.done():
+            self.flusher.cancel()
+            try:
+                await self.flusher
+            except asyncio.CancelledError:
+                pass
+        await self.flush_stats()
 
     async def flush_stats(self):
         """Writes the counters held in memory to the store. A write that fails or takes too long is dropped, with one warning a minute at most."""
@@ -1109,7 +1160,7 @@ class OpamiProtect(CustomGuardrail):
         if not memory:
             return inputs
         if self.monitor:  # nothing is restored; the answer comes back as history: its fingerprint, not its text, is kept
-            await self._remember(state, ident, [(t, "") for t in texts])  # the fingerprint only
+            await self._remember(state, ident, [(t, None) for t in texts])  # the fingerprint only
             return inputs
         # only labels this very call showed to the model are put back: a label from elsewhere, or
         # one the user typed, stays as it is
@@ -1175,6 +1226,17 @@ class OpamiProtect(CustomGuardrail):
             return inputs
         if self.mcp_broken and not self.monitor:
             raise self._refuse("this LiteLLM lacks something the plugin needs to cover MCP calls, so tool results are refused until that is resolved")
+        masked = await self._mask_result(texts, request_data, logging_obj)
+        if not self.monitor:
+            inputs["texts"] = masked
+        return inputs
+
+    async def _mask_result(self, texts, request_data, logging_obj):
+        """The texts of an MCP tool result, masked: with the table of the conversation the call names (under the same key and
+        end user), else with a table that lives for this call only, in a label namespace of its own."""
+        ident = self._identity(request_data, logging_obj, mcp=True)
+        named = self._session(request_data, logging_obj, mcp=True) if ident.known and not self.monitor else None
+        entry = self._key("s", ident.owner, ident.who, named) if named else None
 
         async def mask_all(memory, keep):
             issued_all, out = set(), []
@@ -1210,9 +1272,7 @@ class OpamiProtect(CustomGuardrail):
                 masked = [self._relabel(m, tag) if isinstance(m, str) else m for m in await mask_all({"table": {}, "msgs": {}}, not self.monitor)]
         finally:
             _deadline.reset(token)
-        if not self.monitor:
-            inputs["texts"] = masked
-        return inputs
+        return masked
 
     # -- the checks LiteLLM makes for every request, also one with no text
 
@@ -1226,24 +1286,56 @@ class OpamiProtect(CustomGuardrail):
             raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
 
     async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
-        """LiteLLM hands this the content blocks of an MCP tool result. apply_guardrail gets only their text, so an image,
-        an audio block or a file is dealt with here: with OPAMI_ATTACHMENTS=block it is replaced by a short text, as the
-        chat path refuses a request that carries one. With allow, and in monitor mode, it goes on as it is."""
+        """LiteLLM hands this the content blocks of an MCP tool result, for every guardrail whether or not it was chosen for the
+        call, and apply_guardrail gets only the plain text blocks. So this is where the other blocks are dealt with:
+        - the text of an embedded resource is masked like any other result text (an error here is not seen by LiteLLM, so a
+          failure replaces the block: it never goes on unmasked);
+        - an image, an audio block, a file or a binary resource is replaced by a short text with OPAMI_ATTACHMENTS=block,
+          and goes on as it is with allow.
+        Monitor mode leaves the result as it is."""
         blocks = getattr(response_obj, "mcp_tool_call_response", None)
-        if self.attachments != "block" or self.monitor or not isinstance(blocks, list):
+        if self.monitor or not isinstance(blocks, list) or not isinstance(kwargs, dict):
             return None
-        if all(str(_get(b, "type")) == "text" for b in blocks):
+        kind = lambda b: str(_get(b, "type"))
+        resource_text = lambda b: _get(_get(b, "resource"), "text") if kind(b) == "resource" else None
+        wants = [b for b in blocks if kind(b) != "text"]
+        if not wants:
             return None
-        text = "[A file or an image in this tool result was removed: Opami Protect is set to refuse them.]"
+        event = getattr(GuardrailEventHooks, "post_mcp_call", "post_mcp_call")
+        if self.should_run_guardrail(data=kwargs, event_type=event) is not True:
+            return None  # this guardrail was not chosen for the call
+        notice_text = "[A file or an image in this tool result was removed: Opami Protect is set to refuse them.]"
         try:
             from mcp.types import TextContent
-            notice = TextContent(type="text", text=text)
+            notice = lambda t: TextContent(type="text", text=t)
         except Exception:
-            notice = {"type": "text", "text": text}
-        response_obj.mcp_tool_call_response = [b if str(_get(b, "type")) == "text" else notice for b in blocks]
-        tally = new_tally()
-        tally["refused"] = 1
-        await self._record(kwargs if isinstance(kwargs, dict) else {}, None, True, False, tally)
+            notice = lambda t: {"type": "text", "text": t}
+        tally, out, changed = new_tally(), [], False
+        for b in blocks:
+            text = resource_text(b)
+            if kind(b) == "text":
+                out.append(b)
+            elif isinstance(text, str):  # an embedded text resource: it is text
+                try:
+                    masked = (await self._mask_result([text], kwargs, None))[0]
+                    _set(_get(b, "resource"), "text", masked)
+                    out.append(b)
+                except Exception as e:
+                    tally["refused"] += 1
+                    out.append(notice("[A text resource in this tool result was removed: Opami Protect could not check it.]"))
+                    log.warning("Opami Protect: an embedded text resource of a tool result was removed (%s)", type(e).__name__)
+                changed = True
+            elif self.attachments == "block":
+                tally["refused"] += 1
+                out.append(notice(notice_text))
+                changed = True
+            else:
+                out.append(b)
+        if not changed:
+            return None
+        response_obj.mcp_tool_call_response = out
+        if tally["refused"]:
+            await self._record(kwargs, None, True, False, tally)
         return response_obj
 
     # -- streams of chat completions and of the Responses API
@@ -1364,7 +1456,7 @@ class OpamiProtect(CustomGuardrail):
                 self._get_call(request_data, ident, pop=True)
             memory = self._mine(await self.store.load(state["conv"]), ident) if state else None
             if memory:
-                await self._remember(state, ident, [(t, "") for t in said.values()])
+                await self._remember(state, ident, [(t, None) for t in said.values()])
             return
         memory = self._mine(await self.store.load(state["conv"]), ident) if state else None
         values = {k: v for k, v in values_of(memory["table"]).items() if k in set(state["shown"])} if memory else {}

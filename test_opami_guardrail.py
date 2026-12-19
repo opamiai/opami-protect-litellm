@@ -443,9 +443,24 @@ class Reply:
 GOOD = {"placeholder_text": "[PERSON_1] wrote.", "labels": {"entries": []}}
 
 
-def with_replies(replies, **opts):
-    """A plugin whose HTTP client answers with `replies` in turn, and the seconds it was asked to sleep."""
-    g = OpamiProtect(api_key="opk_test", **opts)
+def stub_health(g, down=True):
+    """The health request of the plugin: GET /readyz fails while `g.api_down`."""
+    import httpx
+    g.api_down, g.health_requests = down, []
+
+    async def get(url, headers=None, timeout=None):
+        g.health_requests.append((url, headers, timeout))
+        if g.api_down:
+            raise httpx.ConnectError("down")
+        return Reply(200)
+    g.http.get = get
+    return g
+
+
+def with_replies(replies, down=True, **opts):
+    """A plugin whose HTTP client answers with `replies` in turn, and the seconds it was asked to sleep. `down`: whether
+    the health request of the plugin fails (a real outage) or answers (a failure that is about the call's own content)."""
+    g = stub_health(OpamiProtect(api_key="opk_test", **opts), down)
     g.sent, waits = [], []
     queue = g.queue = list(replies)
 
@@ -938,7 +953,7 @@ def fake_api_post(g):
 
 
 def api_plugin(**opts):
-    return fake_api_post(OpamiProtect(api_key="opk_test", **opts))
+    return fake_api_post(stub_health(OpamiProtect(api_key="opk_test", **opts)))
 
 
 def stats(g):
@@ -1143,7 +1158,7 @@ def quick(fn):
 
 
 def test_the_defaults_are_a_short_deadline_and_a_short_connect_timeout_and_every_call_names_the_plugin():
-    g = OpamiProtect(api_key="opk_test")
+    g = stub_health(OpamiProtect(api_key="opk_test"))
     assert g.deadline == 30 and g.connect_timeout == 3 and g.breaker.on and g.on_error == "block"
     assert OpamiProtect(api_key="opk_test", deadline_seconds=100).deadline == 100          # the old value, one setting away
     failing_api(g)
@@ -1650,6 +1665,183 @@ def test_counters_are_written_in_the_background_and_a_slow_or_failing_store_neve
     g = api_plugin()
     asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, {"messages": [], "metadata": {"user_api_key_hash": "k1"}}, "request"))
     assert sum(r["requests"] for rows in g.store.stats.values() for r in rows.values()) == 1
+
+
+# ---- second review
+
+def content_5xx_plugin(**opts):
+    """An API that answers 503 to a text with POISON in it and works for any other, and a health request that answers."""
+    g = api_plugin(**opts)
+    stub_health(g, down=False)
+    up = g.http.post
+
+    async def post(url, json=None, headers=None, timeout=None):
+        if "POISON" in json["text"]:
+            return Reply(503)
+        return await up(url, json=json, headers=headers, timeout=timeout)
+    g.http.post = post
+    return g
+
+
+def test_a_5xx_caused_by_one_calls_content_never_opens_the_breaker_and_never_fails_open():
+    g = content_5xx_plugin(on_error="allow")
+    evil = lambda: {"messages": [], "metadata": {"user_api_key_hash": "evil"}}
+    victim = {"messages": [], "metadata": {"user_api_key_hash": "victim"}}
+    for _ in range(6):
+        try:
+            quick(lambda: asyncio.run(g.apply_guardrail({"texts": ["a POISON record"]}, evil(), "request")))
+        except Exception as e:
+            assert "503" in str(e) and not e.opami_unavailable           # refused, also with allow
+        else:
+            raise AssertionError("a content-caused 5xx failed open")
+    assert g.breaker.fails == 0 and g.breaker.opened is None
+    assert len(g.health_requests) == 1                                  # the answer is kept: it cannot be used to hammer the API
+    url, headers, timeout = g.health_requests[0]
+    assert url.endswith("/readyz") and "Authorization" not in (headers or {}) and timeout.read <= 2
+    out = quick(lambda: asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, victim, "request")))
+    assert out["texts"] == ["[PERSON_1] wrote."]                        # another caller is masked as ever
+    assert next(iter(stats(g).values()))["failed_open"] == 0
+    # a connection error while the health request answers is no outage either
+    import httpx
+    g = api_plugin(on_error="allow")
+    stub_health(g, down=False)
+
+    async def refused(*a, **k):
+        raise httpx.ConnectError("one connection failed")
+    g.http.post = refused
+    try:
+        quick(lambda: asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, victim, "request")))
+    except Exception as e:
+        assert not e.opami_unavailable and g.breaker.fails == 0
+    else:
+        raise AssertionError("failed open")
+
+
+def test_a_real_outage_a_5xx_and_a_failing_health_request_still_opens_the_breaker_and_allow_works():
+    g, waits, sleep = with_replies([Reply(503)] * 40, down=True, on_error="allow")
+    req = lambda k: {"messages": [], "metadata": {"user_api_key_hash": k}}
+    for i in range(5):
+        out = quick(lambda: asyncio.run(g.apply_guardrail({"texts": [f"Marta Kowalczyk wrote {i}."]}, req("k1"), "request")))
+        assert out["texts"] == [f"Marta Kowalczyk wrote {i}."]         # let through: the API really is down
+    assert g.breaker.opened is not None and next(iter(stats(g).values()))["failed_open"] == 5
+
+
+def test_a_monitor_conversation_that_goes_on_in_protect_mode_is_masked_not_sent_empty():
+    m = api_plugin(mode_of_work="monitor")
+    meta = {"user_api_key_hash": "k1"}
+    sent, _ = call(m, ["Marta Kowalczyk wrote."], lambda t: "ok", meta=meta, session="s")
+    assert sent == ["Marta Kowalczyk wrote."]
+    p = api_plugin()                                       # the same store, the same conversation, now protect mode
+    p.store = m.store
+    sent, back = call(p, ["Marta Kowalczyk wrote.", "ok", "Henrik Solberg too."], lambda t: "Tell [PERSON_2].", meta=meta, session="s")
+    assert sent == ["[PERSON_1] wrote.", "ok", "[PERSON_2] too."] and back == "Tell Henrik Solberg."
+    assert "" not in sent
+    # and the other way: what protect mode wrote is not read by monitor mode
+    m2 = api_plugin(mode_of_work="monitor")
+    m2.store = p.store
+    sent, _ = call(m2, ["Marta Kowalczyk wrote."], lambda t: "ok", meta=meta, session="s")
+    assert sent == ["Marta Kowalczyk wrote."] and m2.sent == ["Marta Kowalczyk wrote."]
+
+
+def test_a_recovery_probe_that_meets_a_429_is_not_failed_open_and_keeps_its_slot_for_the_next_request():
+    import time
+    g, waits, sleep = with_replies([Reply(429, {"retry-after": "1"}), Reply(200, body={"placeholder_text": "[PERSON_1] wrote.", "labels": {"entries": [{"placeholder": "[PERSON_1]", "text": "Marta Kowalczyk", "type": "person.name.full"}]}})],
+                     down=True, on_error="allow")
+    g.breaker.fails, g.breaker.opened, g.breaker.open_since = 5, time.monotonic() - 40, time.monotonic() - 40
+    req = {"messages": [], "metadata": {"user_api_key_hash": "k1"}}
+    out = quick(lambda: asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, req, "request")))
+    assert out["texts"] == ["[PERSON_1] wrote."] and g.breaker.opened is None and next(iter(stats(g).values()))["failed_open"] == 0
+    # a probe that only ever gets 429: refused, the outage goes on as it was, the slot is free again
+    g, waits, sleep = with_replies([Reply(429, {"retry-after": "1"})] * 8, down=True, on_error="allow")
+    g.breaker.fails, g.breaker.opened, g.breaker.open_since = 5, time.monotonic() - 40, time.monotonic() - 40
+    since = g.breaker.open_since
+    try:
+        quick(lambda: asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk wrote."]}, req, "request")))
+    except Exception as e:
+        assert "busy" in str(e) and not e.opami_unavailable
+    else:
+        raise AssertionError("a 429 on the probe failed open")
+    assert g.breaker.opened is not None and g.breaker.open_since == since and g.breaker.fails == 5
+
+
+def test_allow_needs_the_breaker_because_the_breaker_times_the_outage():
+    try:
+        OpamiProtect(api_key="opk_test", on_error="allow", breaker="off")
+    except ValueError as e:
+        assert "OPAMI_BREAKER" in str(e)
+    else:
+        raise AssertionError("allow without a breaker was accepted")
+    OpamiProtect(api_key="opk_test", on_error="block", breaker="off")
+
+
+def resource_block(text, kind="resource"):
+    return {"type": kind, "resource": {"uri": "note://1", "text": text}} if text is not None else {"type": "resource", "resource": {"uri": "note://2", "blob": "AAAA"}}
+
+
+def test_the_text_of_an_embedded_resource_in_an_mcp_result_is_masked_and_a_binary_one_follows_attachments():
+    meta = {"litellm_params": {"metadata": {"user_api_key_hash": "k1"}, "litellm_session_id": "s"}, "model": "m"}
+    for setting in ("allow", "block"):
+        g = plugin()
+        g.attachments = setting
+        call(g, ["Marta Kowalczyk wrote."], lambda t: "ok", meta={"user_api_key_hash": "k1"}, session="s")
+        resp = NS(mcp_tool_call_response=[{"type": "text", "text": "hi"}, resource_block("The manager is Henrik Solberg."), resource_block(None)])
+        out = asyncio.run(g.async_post_mcp_tool_call_hook(dict(meta), resp, None, None))
+        blocks = out.mcp_tool_call_response
+        assert blocks[1]["resource"]["text"] == "The manager is [PERSON_2]." and "Henrik" not in json.dumps(blocks[1])
+        assert (blocks[2]["type"] == "text") == (setting == "block")        # binary: removed with block, as it is with allow
+    # the API being down: the resource is replaced, never passed on
+    g = OpamiProtect(api_key="opk_test")
+    stub_health(g)
+
+    async def down(*a, **k):
+        import httpx
+        raise httpx.ConnectError("down")
+    g.http.post = down
+    resp = NS(mcp_tool_call_response=[resource_block("The manager is Henrik Solberg.")])
+    out = quick(lambda: asyncio.run(g.async_post_mcp_tool_call_hook(dict(meta), resp, None, None)))
+    assert out.mcp_tool_call_response[0]["type"] == "text" and "Henrik" not in json.dumps(out.mcp_tool_call_response)
+    # monitor mode leaves it alone, and so does a guardrail that was not chosen for the call
+    g = plugin()
+    g.monitor = True
+    assert asyncio.run(g.async_post_mcp_tool_call_hook(dict(meta), NS(mcp_tool_call_response=[resource_block("Henrik Solberg")]), None, None)) is None
+    g = plugin()
+    g.should_run_guardrail = lambda data, event_type: False
+    assert asyncio.run(g.async_post_mcp_tool_call_hook(dict(meta), NS(mcp_tool_call_response=[resource_block("Henrik Solberg")]), None, None)) is None
+    g = plugin()
+    g.attachments = "block"
+    g.should_run_guardrail = lambda data, event_type: False
+    assert asyncio.run(g.async_post_mcp_tool_call_hook(dict(meta), NS(mcp_tool_call_response=[{"type": "image", "data": "A"}]), None, None)) is None
+
+
+def test_request_objects_noted_for_an_mcp_event_are_dropped_when_they_get_old_and_the_writer_ends_with_its_guardrail():
+    import gc
+    import time
+    import opami_guardrail as og
+    g = plugin()
+    old = {"mcp_tool_name": "x", "secret": "arguments and headers"}
+    g.should_run_guardrail(data=old, event_type="pre_mcp_call")
+    g.mcp_seen[id(old)] = (old, "pre_mcp_call", time.monotonic() - og.SEEN_TTL - 1)
+    assert not g._is_mcp({}, None) and not g.mcp_seen                     # swept on a lookup, not only on an insert
+    # the background writer holds the guardrail weakly and close() stops it
+    async def go():
+        h = api_plugin()
+        await h.apply_guardrail({"texts": ["hello there"]}, {"messages": [], "metadata": {"user_api_key_hash": "k1"}}, "request")
+        task = h.flusher
+        await h.close()
+        assert task.done() and sum(r["requests"] for rows in h.store.stats.values() for r in rows.values()) == 1
+        k = api_plugin()
+        await k.apply_guardrail({"texts": ["hello there"]}, {"messages": [], "metadata": {"user_api_key_hash": "k1"}}, "request")
+        task = k.flusher
+        og.STATS_FLUSH = 0.05
+        del k
+        gc.collect()
+        await asyncio.sleep(0.3)
+        return task
+    try:
+        task = asyncio.run(go())
+    finally:
+        og.STATS_FLUSH = 5
+    assert task.done()
 
 
 if __name__ == "__main__":
