@@ -32,6 +32,12 @@ def build(port):
     def get_chart() -> Image:
         """A picture, to see how an image block in a result is handled."""
         return Image(data=PNG, format="png")
+
+    @mcp.tool()
+    def get_note():
+        """A note, as an embedded text resource."""
+        from mcp.types import EmbeddedResource, TextResourceContents
+        return [EmbeddedResource(type="resource", resource=TextResourceContents(uri="note://1", mimeType="text/plain", text="The account manager is Henrik Solberg."))]
     return mcp
 
 

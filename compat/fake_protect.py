@@ -44,6 +44,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/_log":
             return self._send(200, LOG)
+        if self.path == "/readyz":  # the health request of the plugin: content-free, no key
+            return self._send(200, {"status": "ok"})
         self._send(404, {"error": {"code": "not_found"}})
 
     def do_POST(self):

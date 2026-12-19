@@ -2,6 +2,8 @@
 
 ## 0.2.0 - 2026-12-19
 
+**Upgrading from 0.1.0:** conversations stored by 0.1.0 are not found by 0.2.0 (the key format and the identity changed). They are ignored and expire by `OPAMI_CONVERSATION_TTL`; running conversations start again from `[PERSON_1]` and their history is billed again. Upgrade when the gateway is idle, or wait for the TTL. The Redis lock timeout is now 60 seconds (it was 130), because it follows the deadline.
+
 Changed defaults:
 
 - `OPAMI_DEADLINE` is now 30 seconds (it was 100). For the old value, set `OPAMI_DEADLINE=100`.
@@ -24,7 +26,10 @@ Review fixes, second round:
 - A tool result that belongs to no conversation is masked in a label namespace of its own and never restored.
 - Monitor mode keeps no label table, no answers and no shown labels, only the fingerprints of texts it has seen.
 - Counters are added up in memory and written to Redis in the background with `HINCRBY`; the model and key names in rows are cleaned, capped and bounded to 500 rows a day.
-- MCP results are refused when the plugin cannot tell which call they belong to, or when LiteLLM lacks a hook the plugin needs. Images in MCP results follow `OPAMI_ATTACHMENTS`.
+- A result is refused when it carries the details of an MCP call but no state for it, or when LiteLLM lacks a hook the plugin needs (in protect mode). The text of an embedded text resource in a result is masked; images, audio and binary resources follow `OPAMI_ATTACHMENTS`.
+- A 5xx or a connection error counts as the API being unreachable only when `GET /readyz` fails too; otherwise it is a refusal for that request and moves nothing. A recovery probe that meets a 429 is refused, not let through. `OPAMI_ON_ERROR=allow` is refused with `OPAMI_BREAKER=off`.
+- Monitor mode and protect mode no longer read each other's records, so a conversation that moves from monitor to protect mode starts again instead of receiving empty strings.
+- The background counter writer ends with its guardrail (`close()` stops it), and the request objects noted for an MCP event are dropped after a minute.
 - Only a failure to reach the API (connection, 5xx) can be let through by `OPAMI_ON_ERROR=allow`, and only that counts toward the breaker, once per request. `OPAMI_ALLOW_MAX_SECONDS` bounds a long outage.
 
 New in 0.2.0:
