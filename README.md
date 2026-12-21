@@ -228,6 +228,25 @@ By default (`OPAMI_ON_ERROR=block`) a request is refused when Opami Protect cann
 
 Other changes to know: the default `OPAMI_DEADLINE` is 30 seconds (it was 100; set `OPAMI_DEADLINE=100` for the old value), the Redis lock timeout follows it (60 seconds, it was 130), the counters are on by default and write `opami:stats:*` keys to Redis, and the plugin now lists the MCP events among the events it supports.
 
+## Claude Code
+
+Claude Code talks to the gateway over the Anthropic Messages API (`/v1/messages`). Answers, streamed answers and the input of tool calls are restored there; the text of tool results (file contents, command output) is masked before the model like any other text.
+
+- **With a claude.ai subscription** (Claude Code's own login, forwarded by LiteLLM), set `skip_system_message_in_guardrail: true` on the guardrail. Anthropic refuses a subscription request whose Claude Code system prompt was changed, with a bare `429 rate_limit_error`, and Claude Code retries it again and again. The system prompt then reaches the model unmasked; it holds Claude Code's instructions and details of the machine, such as folder paths and the git user.
+
+  ```yaml
+  guardrails:
+    - guardrail_name: "opami-protect"
+      litellm_params:
+        guardrail: opami_guardrail.OpamiProtect
+        mode: [pre_call, post_call]
+        api_key: os.environ/OPAMI_API_KEY
+        default_on: true
+        skip_system_message_in_guardrail: true
+  ```
+
+- File names and paths can be taken for private details and masked, so the model may not see the name of a file it was asked to use. Leave such types unchanged with `OPAMI_EXCLUDE`.
+
 ## Limits
 
 - Pronouns and descriptions ("she", "the customs lead") are not linked to a name. Nicknames with no word in common with the name are not linked either.
@@ -242,23 +261,25 @@ Other changes to know: the default `OPAMI_DEADLINE` is 30 seconds (it was 100; s
 - LiteLLM's setting `skip_system_message_in_guardrail`, when you switch it on, keeps the system prompt away from every guardrail: it then reaches the model unmasked.
 - A first name that matches one full name inside a conversation takes that name's label, also for a different person with the same first name.
 - When a conversation without a session id is edited and resent, the part that matches an earlier call continues that call's labels and the rest starts a copy: the two branches never share labels added after the split. The copy is cut back to what the plugin knew at that call, which is exact when the label table only grows.
-- On chat completions and the Responses API the plugin takes over the streaming of the answer from LiteLLM's guardrail layer. The applied-guardrails header and the guardrail entry in LiteLLM's logs are kept. Streams of other routes (for example `/v1/messages`) go through LiteLLM's own handling, which is not covered by the checks.
+- On chat completions, the Responses API and the Anthropic Messages API (`/v1/messages`) the plugin takes over the streaming of the answer from LiteLLM's guardrail layer. For `/v1/messages` LiteLLM does this only for a guardrail that rewrites answers, so the plugin sets LiteLLM's `mask_response_content` itself. The applied-guardrails header and the guardrail entry in LiteLLM's logs are kept. Streams of other routes (for example Gemini's) go through LiteLLM's own handling, which is not covered by the checks.
+- The thinking blocks of an Anthropic answer are passed on as they are, labels included: the provider signs them and checks them when they come back in the next request.
 - Images, audio and files in an MCP tool result are handled by `OPAMI_ATTACHMENTS` (block replaces them with a short text, allow passes them), not masked.
 - Counters are written in the background, every few seconds. A gateway that is killed can lose the last few seconds of them.
 - A known spelling is found again by exact case and whole words, and only when it has 4 or more characters.
 
 ## Compatibility
 
-Tested with real LiteLLM proxies, a real Redis and local stand-ins for the Opami Protect API, the model and an MCP server (`compat/`, full results in [`compat/RESULTS.md`](https://github.com/opamiai/opami-protect-litellm/blob/main/compat/RESULTS.md)). Python 3.12 on macOS. The unit tests run in CI on Python 3.10 to 3.13; Python 3.14 is not tested. LiteLLM versions other than the four below were not tested.
+Tested with real LiteLLM proxies, a real Redis and local stand-ins for the Opami Protect API, the model and an MCP server (`compat/`, full results in [`compat/RESULTS.md`](https://github.com/opamiai/opami-protect-litellm/blob/main/compat/RESULTS.md)). Python 3.12 on macOS. The unit tests run in CI on Python 3.10 to 3.13; Python 3.14 is not tested. LiteLLM versions other than the ones below were not tested. The Anthropic Messages checks were added on 21 Dec 2026 and run on 1.113.6; CI runs them on the other versions.
 
-| LiteLLM | Chat completions | Responses API | MCP tool calls | Counters and report (Redis) | Monitor mode |
-|---|---|---|---|---|---|
-| 1.112.9 | 10 of 10 | 13 of 13 | 9 of 9 | 1 of 1 | 5 of 5 |
-| 1.113.7 | 10 of 10 | 13 of 13 | 9 of 9 | 1 of 1 | 5 of 5 |
-| 1.114.1 | 10 of 10 | 13 of 13 | 9 of 9 | 1 of 1 | 5 of 5 |
-| 1.114.2 | 10 of 10 | 13 of 13 | 9 of 9 | 1 of 1 | 5 of 5 |
+| LiteLLM | Chat completions | Responses API | Anthropic Messages | MCP tool calls | Counters and report (Redis) | Monitor mode |
+|---|---|---|---|---|---|---|
+| 1.112.9 | 10 of 10 | 13 of 13 | not run | 9 of 9 | 1 of 1 | 5 of 5 |
+| 1.113.6 | 10 of 10 | 13 of 13 | 6 of 6 | 9 of 9 | 1 of 1 | 5 of 5 |
+| 1.113.7 | 10 of 10 | 13 of 13 | not run | 9 of 9 | 1 of 1 | 5 of 5 |
+| 1.114.1 | 10 of 10 | 13 of 13 | not run | 9 of 9 | 1 of 1 | 5 of 5 |
+| 1.114.2 | 10 of 10 | 13 of 13 | not run | 9 of 9 | 1 of 1 | 5 of 5 |
 
-All checks pass on all four versions. The MCP checks use LiteLLM's REST route for tool calls (`/mcp-rest/tools/call`), not the `/mcp` transport.
+All checks that were run pass on every version. The MCP checks use LiteLLM's REST route for tool calls (`/mcp-rest/tools/call`), not the `/mcp` transport.
 
 ## Responses API
 

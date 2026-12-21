@@ -1,6 +1,6 @@
 """A local OpenAI-compatible stand-in for a model provider, for the compatibility checks.
 
-POST /v1/chat/completions and POST /v1/responses. The reply names the labels found in the last
+POST /v1/chat/completions, POST /v1/responses and POST /v1/messages (Anthropic). The reply names the labels found in the last
 user message. Streamed replies come in 3-character chunks. When `tools` is sent, the reply is a
 tool call whose arguments hold those labels. GET /_log returns every request received.
 Standard library only.
@@ -79,6 +79,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.chat(body)
         if self.path.endswith("/responses"):
             return self.responses_route(body)
+        if self.path.endswith("/messages"):
+            return self.messages(body)
         self._json({"error": "not found"}, 404)
 
     # ---- chat completions
@@ -155,6 +157,35 @@ class Handler(BaseHTTPRequestHandler):
             self._sse({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": text}, "response.output_text.done")
         self._sse({"type": "response.output_item.done", "output_index": 0, "item": item}, "response.output_item.done")
         self._sse({"type": "response.completed", "response": {**base, "output": output, "usage": usage}}, "response.completed")
+
+    # ---- Anthropic messages
+
+    def messages(self, body):
+        msgs = body.get("messages") or []
+        last = next((text_of(m.get("content")) for m in reversed(msgs) if m.get("role") == "user"), "")
+        found = labels_in(last)
+        base = {"id": "msg_fake", "type": "message", "role": "assistant", "model": body.get("model", "fake")}
+        usage = {"input_tokens": 1, "output_tokens": 1}
+        if body.get("tools"):
+            block = {"type": "tool_use", "id": "toolu_1", "name": body["tools"][0]["name"],
+                     "input": {"to": found[0] if found else "nobody", "note": last}}
+            stop, start, pieces = "tool_use", {**block, "input": {}}, chunks(json.dumps(block["input"]))
+            delta = lambda p: {"type": "input_json_delta", "partial_json": p}
+        else:
+            block = {"type": "text", "text": reply_text(last)}
+            stop, start, pieces = "end_turn", {"type": "text", "text": ""}, chunks(block["text"])
+            delta = lambda p: {"type": "text_delta", "text": p}
+        if not body.get("stream"):
+            return self._json({**base, "content": [block], "stop_reason": stop, "stop_sequence": None, "usage": usage})
+        self._sse_start()
+        self._sse({"type": "message_start", "message": {**base, "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}}, "message_start")
+        self._sse({"type": "content_block_start", "index": 0, "content_block": start}, "content_block_start")
+        self._sse({"type": "ping"}, "ping")
+        for piece in pieces:
+            self._sse({"type": "content_block_delta", "index": 0, "delta": delta(piece)}, "content_block_delta")
+        self._sse({"type": "content_block_stop", "index": 0}, "content_block_stop")
+        self._sse({"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 1}}, "message_delta")
+        self._sse({"type": "message_stop"}, "message_stop")
 
 
 if __name__ == "__main__":

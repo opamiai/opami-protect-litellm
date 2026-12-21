@@ -159,6 +159,82 @@ class _Stream:
         return out
 
 
+SSE_END = re.compile(rb"\r?\n\r?\n")
+SSE_DELTAS = {"text_delta": ("text", False), "input_json_delta": ("partial_json", True)}
+
+
+def _sse_frame(data):
+    return f"event: {data.get('type')}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+
+
+class _SSE:
+    """An Anthropic Messages stream (/v1/messages), which reaches the plugin as raw server-sent event bytes in
+    transport reads that can cut a frame, a label or a character anywhere. Whole frames are rebuilt; the text
+    and the tool input of each content block are restored with a holdback, and what a block holds back is
+    released just before that block's content_block_stop. Thinking is signed by the provider and goes back to
+    it in the next request as it is: it is never changed. A frame that is not one JSON event passes unchanged."""
+
+    def __init__(self, values):
+        self.values, self.buf, self.streams = values, b"", {}
+
+    def feed(self, item):
+        self.buf += item if isinstance(item, bytes) else item.encode()
+        out = []
+        while m := SSE_END.search(self.buf):
+            frame, self.buf = self.buf[:m.end()], self.buf[m.end():]
+            out += self._frame(frame)
+        return out
+
+    def end(self):
+        """What is still held, then an unfinished frame as it came: the stream ended or failed."""
+        out = self._release(lambda idx: True)
+        if self.buf:
+            out.append(self.buf)
+            self.buf = b""
+        return out
+
+    def _release(self, which):
+        out = []
+        for (idx, as_json), s in self.streams.items():
+            if s.held and which(idx):
+                kind = "input_json_delta" if as_json else "text_delta"
+                out.append(_sse_frame({"type": "content_block_delta", "index": idx,
+                                       "delta": {"type": kind, SSE_DELTAS[kind][0]: s.flush()}}))
+        return out
+
+    def _frame(self, frame):
+        try:
+            data = [line[5:].lstrip(" ") for line in frame.decode("utf-8").splitlines() if line.startswith("data:")]
+            event = json.loads(data[0]) if len(data) == 1 else None
+        except ValueError:
+            event = None
+        kind = event.get("type") if isinstance(event, dict) else None
+        if kind == "content_block_delta" and isinstance(event.get("delta"), dict):
+            delta, idx = event["delta"], event.get("index")
+            field, as_json = SSE_DELTAS.get(delta.get("type"), (None, False))
+            if field and isinstance(delta.get(field), str):
+                s = self.streams.setdefault((idx, as_json), _Stream(self.values, as_json))
+                delta[field] = s.feed(delta[field])
+                return [_sse_frame(event)] if delta[field] else []
+        elif kind == "content_block_start" and isinstance(event.get("content_block"), dict):
+            block = event["content_block"]
+            if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"]:
+                block["text"] = restore(block["text"], self.values)
+                return [_sse_frame(event)]
+            if block.get("type") == "tool_use" and block.get("input"):
+                block["input"] = json.loads(restore(json.dumps(block["input"], ensure_ascii=False), _escaped(self.values)))
+                return [_sse_frame(event)]
+        elif kind == "content_block_stop":
+            return self._release(lambda idx: idx == event.get("index")) + [frame]
+        elif kind in ("message_stop", "error"):
+            return self._release(lambda idx: True) + [frame]
+        return [frame]
+
+    def said(self):
+        """The text of each text block, restored and as the model wrote it."""
+        return [(s.out, s.raw) for (idx, as_json), s in self.streams.items() if not as_json]
+
+
 # ---------------- counters ----------------
 
 STATS_DAYS = 100  # how long the daily counters are kept
@@ -512,6 +588,10 @@ class OpamiProtect(CustomGuardrail):
             kwargs.setdefault("supported_event_hooks", [getattr(GuardrailEventHooks, n) for n in
                                                         ("pre_call", "post_call", "pre_mcp_call", "post_mcp_call")])
         super().__init__(**kwargs)
+        # The plugin rewrites answers. On routes whose streams LiteLLM translates (the Anthropic Messages API,
+        # /v1/messages) LiteLLM hands a stream to the guardrail's own hook below only when this is set;
+        # otherwise it runs a path that checks the stream and drops every rewrite, labels included.
+        self.mask_response_content = True
 
     # -- helpers
 
@@ -1461,33 +1541,36 @@ class OpamiProtect(CustomGuardrail):
             return
         memory = self._mine(await self.store.load(state["conv"]), ident) if state else None
         values = {k: v for k, v in values_of(memory["table"]).items() if k in set(state["shown"])} if memory else {}
-        streams, linked, finished = {}, False, False
+        streams, sse, linked, finished = {}, _SSE(values), False, False
         try:
             try:
                 async for item in response:
-                    rid = _get(_get(item, "response"), "id")
-                    if rid and not linked:  # the first event of a Responses stream names the response
-                        linked = True
-                        await self._link_response(ident, rid, state)
-                    if getattr(item, "choices", None) is not None:
-                        items = self._restore_chat_chunk(item, streams, values)
-                    elif str(getattr(_get(item, "type"), "value", _get(item, "type"))).startswith("response."):
-                        items = self._restore_event(item, streams, values)
+                    if isinstance(item, (bytes, str)):  # an Anthropic Messages stream, as server-sent event bytes
+                        items = sse.feed(item)
                     else:
-                        items = [item]
+                        rid = _get(_get(item, "response"), "id")
+                        if rid and not linked:  # the first event of a Responses stream names the response
+                            linked = True
+                            await self._link_response(ident, rid, state)
+                        if getattr(item, "choices", None) is not None:
+                            items = self._restore_chat_chunk(item, streams, values)
+                        elif str(getattr(_get(item, "type"), "value", _get(item, "type"))).startswith("response."):
+                            items = self._restore_event(item, streams, values)
+                        else:
+                            items = [item]
                     for out in items:
                         yield out
             except Exception:
-                for out in self._release(streams):
+                for out in self._release(streams) + sse.end():
                     yield out
                 raise
-            for out in self._release(streams):  # a stream that ended without a finish: nothing is lost
+            for out in self._release(streams) + sse.end():  # a stream that ended without a finish: nothing is lost
                 yield out
             finished = True
         finally:
             self._get_call(request_data, ident, pop=True)
         if finished and memory:
-            await self._remember(state, ident, [(s.out, s.raw) for k, s in streams.items() if k[0] in ("t", "output_text")])
+            await self._remember(state, ident, [(s.out, s.raw) for k, s in streams.items() if k[0] in ("t", "output_text")] + sse.said())
             try:  # the guardrail's own log entry for this call, which LiteLLM writes for the calls it handles itself
                 self.add_standard_logging_guardrail_information_to_request_data(
                     guardrail_json_response={"streamed": True}, request_data=request_data, guardrail_status="success",

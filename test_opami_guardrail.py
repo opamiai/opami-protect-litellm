@@ -274,6 +274,85 @@ def test_streamed_responses_events_are_restored_and_the_response_is_linked():
     assert sent["texts"] == ["[PERSON_2] signed."]
 
 
+def sse_frame(data):
+    return f"event: {data['type']}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+
+
+def sse_events(items):
+    """The events of the byte chunks a stream hook yielded, parsed back."""
+    raw = b"".join(i if isinstance(i, bytes) else i.encode() for i in items).decode()
+    return [json.loads(line[6:]) for frame in raw.split("\n\n") for line in frame.split("\n") if line.startswith("data: ")]
+
+
+def anthropic_stream(answer, args, thinking):
+    """An Anthropic Messages stream: a thinking block, a text block and a tool call, in 3-character deltas."""
+    ev = [{"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": []}},
+          {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}]
+    ev += [{"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thinking}},
+           {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}},
+           {"type": "content_block_stop", "index": 0},
+           {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}, {"type": "ping"}]
+    ev += [{"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": answer[i:i + 3]}} for i in range(0, len(answer), 3)]
+    ev += [{"type": "content_block_stop", "index": 1},
+           {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "send", "input": {}}}]
+    ev += [{"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": args[i:i + 3]}} for i in range(0, len(args), 3)]
+    ev += [{"type": "content_block_stop", "index": 2},
+           {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}}, {"type": "message_stop"}]
+    raw = b"".join(sse_frame(e) for e in ev)
+    return [raw[i:i + 7] for i in range(0, len(raw), 7)]  # transport reads that cut frames, labels and characters
+
+
+def test_streamed_anthropic_messages_answers_and_tool_use_input_are_restored():
+    g = plugin()
+    req = opened(g, "Marta Kowalczyk wrote to us.")
+    answer, args, thinking = "Call [PERSON_1] now — ok.", '{"to": "[PERSON_1]", "n": 2}', "The user means [PERSON_1]."
+    got = asyncio.run(run_stream(g, anthropic_stream(answer, args, thinking), req))
+    assert all(isinstance(i, bytes) for i in got)
+    events = sse_events(got)
+    text = [e["delta"]["text"] for e in events if e["type"] == "content_block_delta" and e["index"] == 1]
+    assert "".join(text) == "Call Marta Kowalczyk now — ok." and not any("[" in t or "PERSON" in t for t in text)
+    parts = [e["delta"]["partial_json"] for e in events if e["type"] == "content_block_delta" and e["index"] == 2]
+    assert json.loads("".join(parts)) == {"to": "Marta Kowalczyk", "n": 2}
+    # thinking is signed by the provider and goes back to it as it is: never changed
+    assert [e["delta"].get("thinking") for e in events if e["type"] == "content_block_delta" and e["index"] == 0][0] == thinking
+    # every block ends after all of its text, and the order of the other events is kept
+    kinds = [(e["type"], e.get("index")) for e in events if e["type"] != "content_block_delta"]
+    assert kinds == [("message_start", None), ("content_block_start", 0), ("content_block_stop", 0), ("content_block_start", 1),
+                     ("ping", None), ("content_block_stop", 1), ("content_block_start", 2), ("content_block_stop", 2),
+                     ("message_delta", None), ("message_stop", None)]
+    last = max(i for i, e in enumerate(events) if e.get("index") == 1 and e["type"] == "content_block_delta")
+    assert events[last + 1] == {"type": "content_block_stop", "index": 1}
+    # the streamed answer comes back as history: it is remembered, so only the new text goes to the API
+    req2 = {"messages": req["messages"] + [{"role": "assistant", "content": "Call Marta Kowalczyk now — ok."}, {"role": "user", "content": "Thanks."}],
+            "metadata": {"user_api_key_hash": "k1"}}
+    n = len(g.calls)
+    asyncio.run(g.apply_guardrail({"texts": [m["content"] for m in req2["messages"]]}, req2, "request"))
+    assert [c[0] for c in g.calls[n:]] == ["Thanks."]
+
+
+def test_an_anthropic_stream_cut_off_mid_frame_releases_what_it_held():
+    g = plugin()
+    req = opened(g, "Marta Kowalczyk wrote to us.")
+    head = [sse_frame({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            sse_frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Ask [PERSON_1"}})]
+    got = asyncio.run(run_stream(g, head + [b'event: content_block_delta\ndata: {"type": "content_blo'], req))
+    events = sse_events(got[:-1])
+    assert "".join(e["delta"]["text"] for e in events if e["type"] == "content_block_delta") == "Ask [PERSON_1"  # no closing bracket: not a label
+    assert got[-1] == b'event: content_block_delta\ndata: {"type": "content_blo'  # an unfinished frame is passed on as it came
+    # frames the plugin cannot read pass on unchanged, and do not stop the stream
+    odd = [b'event: content_block_delta\ndata: {"type": "content_block_delta", "index": 0, "delta": "x"}\n\n',
+           b'event: content_block_start\ndata: {"type": "content_block_start", "index": 1, "content_block": null}\n\n',
+           b"data: not json\n\n", b": a comment\n\n"]
+    req = opened(g, "Marta Kowalczyk wrote to us.")
+    assert asyncio.run(run_stream(g, odd, req)) == odd
+
+
+def test_the_plugin_takes_over_streams_that_litellm_would_only_check():
+    # LiteLLM hands a guardrail's own stream hook the streams of routes it translates (such as /v1/messages)
+    # only when the guardrail rewrites answers; otherwise it runs a check-only path that drops the restore
+    assert plugin().mask_response_content is True
+
+
 def responses_turn(g, text, answer, prev=None, rid=None, owner="k1"):
     async def go():
         req = {"input": text, "metadata": {"user_api_key_hash": owner}}
