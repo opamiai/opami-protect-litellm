@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 - 2026-12-21
+
+- **Anthropic Messages API (`/v1/messages`), the route Claude Code uses:** streamed answers are now restored, text and tool input, with the same holdback as on the other routes, from the raw server-sent event bytes LiteLLM passes on (frames, labels and characters can be cut anywhere between two reads). What a content block holds back is released just before its `content_block_stop`. Before, LiteLLM ran its own check-only path for these streams and the answer reached the client with its labels. The plugin now sets LiteLLM's `mask_response_content`, which is what makes LiteLLM hand it these streams.
+- Thinking blocks are passed on unchanged: the provider signs them.
+- README: a Claude Code section. With a claude.ai subscription set `skip_system_message_in_guardrail: true`, or Anthropic refuses every request with a bare 429.
+- `compat/`: an Anthropic Messages route (6 checks) in `run.py`, and `/v1/messages` in `fake_model.py`.
+
 ## 0.2.0 - 2026-12-19
 
 **Upgrading from 0.1.0:** conversations stored by 0.1.0 are not found by 0.2.0 (the key format and the identity changed). They are ignored and expire by `OPAMI_CONVERSATION_TTL`; running conversations start again from `[PERSON_1]` and their history is billed again. Upgrade when the gateway is idle, or wait for the TTL. The Redis lock timeout is now 60 seconds (it was 130), because it follows the deadline.

@@ -2,7 +2,7 @@
 FROM python:3.12-slim
 ARG LITELLM_VERSION=1.114.1
 # The plugin, from PyPI, by version. See docker-compose.local.yml to use the file from this repository instead.
-ARG PLUGIN_SPEC="opami-protect-litellm[redis]==0.2.0"
+ARG PLUGIN_SPEC="opami-protect-litellm[redis]==0.2.1"
 RUN pip install --no-cache-dir "litellm[proxy]==${LITELLM_VERSION}" ${PLUGIN_SPEC}
 WORKDIR /app
 COPY config.yaml /app/config.yaml

@@ -6,7 +6,7 @@ Run it with the Python of the environment that has LiteLLM installed:
 
 It starts the two stand-ins (fake_protect.py, fake_model.py) and a LiteLLM proxy with the plugin,
 on free ports, then sends requests through the proxy: the chat completions route first, then the
-OpenAI Responses route. One line per check. Exit code 1 when a check fails. It stops what it
+OpenAI Responses route, then the Anthropic Messages route (/v1/messages). One line per check. Exit code 1 when a check fails. It stops what it
 started by process id. No real API and no key is used.
 """
 import argparse
@@ -27,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 TOOL_CHAT = [{"type": "function", "function": {"name": "send_note", "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "note": {"type": "string"}}}}}]
+TOOL_MSG = [{"name": "send_note", "input_schema": {"type": "object", "properties": {"to": {"type": "string"}, "note": {"type": "string"}}}}]
 TOOL_RESP = [{"type": "function", "name": "send_note", "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "note": {"type": "string"}}}}]
 
 
@@ -123,6 +124,11 @@ model_list:
     litellm_params:
       model: openai/fake-model
       api_base: {self.model_url}/v1
+      api_key: not-a-key
+  - model_name: fake-anthropic
+    litellm_params:
+      model: anthropic/fake-model
+      api_base: {self.model_url}
       api_key: not-a-key
 
 mcp_servers:
@@ -428,6 +434,111 @@ def run_route(rig, route, results):
 KNOWN_LIMITS = set()
 
 
+def run_messages(rig, results):
+    """The Anthropic Messages route (/v1/messages): the one Claude Code uses. LiteLLM sends its streams to the
+    plugin as raw server-sent event bytes."""
+    route, url = "messages", "/v1/messages"
+    http = httpx.Client(base_url=rig.proxy_url, timeout=60, headers={"Authorization": f"Bearer {rig.key}"})
+
+    def body(content, **extra):
+        msgs = content if isinstance(content, list) else [{"role": "user", "content": content}]
+        return {"model": "fake-anthropic", "max_tokens": 200, "messages": msgs, **extra}
+
+    def text_of(j):
+        return "".join(b.get("text", "") for b in j.get("content") or [] if b.get("type") == "text")
+
+    def check(name, fn):
+        try:
+            why = fn()
+        except Exception as e:  # a crash is a failed check
+            why = f"{type(e).__name__}: {e}"
+        results.append({"route": route, "check": name, "ok": why is None, "note": why or ""})
+        print(f"{'PASS' if why is None else 'FAIL'} [{route}] {name}" + (f": {why}" if why else ""), flush=True)
+
+    def deltas(text, field, **extra):
+        """The deltas of one streamed answer, and every event in order."""
+        out, events = [], []
+        with http.stream("POST", url, json=body(text, stream=True, **extra)) as r:
+            if r.status_code != 200:
+                raise RuntimeError(f"status {r.status_code}")
+            for ev in sse(r):
+                events.append(ev)
+                if ev.get("type") == "content_block_delta" and field in (ev.get("delta") or {}):
+                    out.append(ev["delta"][field])
+        return out, events
+
+    def plain():
+        n = len(rig.model_log())
+        r = http.post(url, json=body("Marta Kowalczyk wrote to us about invoice 41."))
+        if r.status_code != 200:
+            return f"status {r.status_code} {r.text[:200]}"
+        sent = sent_to_model(rig, n)
+        if "Marta" in sent or "[PERSON_1]" not in sent:
+            return f"the model received: {sent[:200]}"
+        out = text_of(r.json())
+        if "Marta Kowalczyk" not in out or "[PERSON" in out:
+            return f"answer: {out!r}"
+
+    def streamed():
+        n = len(rig.model_log())
+        parts, events = deltas("Henrik Solberg moved the meeting to Friday.", "text")
+        if "Henrik" in sent_to_model(rig, n):
+            return "a real name reached the model"
+        if "Henrik Solberg" not in "".join(parts):
+            return f"streamed answer: {''.join(parts)!r}"
+        if any("[" in d or "PERSON" in d for d in parts):
+            return f"a delta holds a half or whole label: {[d for d in parts if '[' in d or 'PERSON' in d][:3]}"
+        kinds = [e.get("type") for e in events if e.get("type") != "content_block_delta"]
+        if kinds[-3:] != ["content_block_stop", "message_delta", "message_stop"] or kinds[0] != "message_start":
+            return f"events out of order: {kinds}"
+
+    def tool_call():
+        n = len(rig.model_log())
+        r = http.post(url, json=body("Email Henrik Solberg about the delay.", tools=TOOL_MSG))
+        if r.status_code != 200:
+            return f"status {r.status_code} {r.text[:200]}"
+        if "Henrik" in sent_to_model(rig, n):
+            return "a real name reached the model"
+        use = next(b for b in r.json()["content"] if b.get("type") == "tool_use")
+        if use["input"].get("to") != "Henrik Solberg" or "[PERSON" in json.dumps(use["input"]):
+            return f"input: {use['input']}"
+
+    def tool_call_streamed():
+        parts, _ = deltas("Email Marta Kowalczyk about the refund.", "partial_json", tools=TOOL_MSG)
+        joined = "".join(parts)
+        if any("[" in p or "PERSON" in p for p in parts):
+            return f"a delta holds a half or whole label: {[p for p in parts if '[' in p or 'PERSON' in p][:3]}"
+        parsed = json.loads(joined)
+        if parsed.get("to") != "Marta Kowalczyk":
+            return f"streamed input: {joined[:200]!r}"
+
+    def second_turn():
+        first = "Marta Kowalczyk asked for a refund (messages)."
+        parts, _ = deltas(first, "text")
+        a1 = "".join(parts)
+        new = "Henrik Solberg will call back (messages)."
+        history = [{"role": "user", "content": first}, {"role": "assistant", "content": [{"type": "text", "text": a1}]},
+                   {"role": "user", "content": [{"type": "text", "text": new}]}]
+        n_model, n_protect = len(rig.model_log()), len(rig.protect_log())
+        r2 = http.post(url, json=body(history))
+        if r2.status_code != 200:
+            return f"status {r2.status_code} {r2.text[:200]}"
+        sent_texts = [c["text"] for c in rig.protect_log()[n_protect:]]
+        if sent_texts != [new]:
+            return f"the API received {sent_texts}"
+        up = sent_to_model(rig, n_model)
+        if "Marta" in up or "Henrik" in up:
+            return "a real name reached the model"
+        if "Henrik Solberg" not in text_of(r2.json()):
+            return f"answer: {text_of(r2.json())!r}"
+
+    check("plain answer restored", plain)
+    check("streamed answer restored, no half label, events in order", streamed)
+    check("tool_use input restored", tool_call)
+    check("streamed tool_use input restored", tool_call_streamed)
+    check("second turn after a streamed answer sends only the new text", second_turn)
+
+
 def mcp_call(rig, http, args, session=None, name="lookup_customer"):
     body = {"server_id": "crm", "name": name, "arguments": args}
     if session:
@@ -635,6 +746,7 @@ def run_report(rig, results):
 def run_protect(rig, results, mcp_supported):
     run_route(rig, "chat", results)
     run_route(rig, "responses", results)
+    run_messages(rig, results)
     if mcp_supported:
         run_mcp(rig, results)
     else:
@@ -653,7 +765,8 @@ def run_protect(rig, results, mcp_supported):
         results.append({"route": "mcp", "check": "API down: the tool result is blocked", "ok": bool(ok), "note": note})
         print(f"{'PASS' if ok else 'FAIL'} [mcp] API down: the tool result is blocked" + (f": {note}" if note else ""), flush=True)
     for route, url, payload in (("chat", "/v1/chat/completions", {"model": "fake", "messages": [{"role": "user", "content": "Marta Kowalczyk is on the phone."}]}),
-                                ("responses", "/v1/responses", {"model": "fake", "input": "Marta Kowalczyk is on the phone."})):
+                                ("responses", "/v1/responses", {"model": "fake", "input": "Marta Kowalczyk is on the phone."}),
+                                ("messages", "/v1/messages", {"model": "fake-anthropic", "max_tokens": 50, "messages": [{"role": "user", "content": "Marta Kowalczyk is on the phone."}]})):
         n = len(rig.model_log())
         r = httpx.post(rig.proxy_url + url, json=payload, timeout=60, headers={"Authorization": f"Bearer {rig.key}"})
         ok = r.status_code >= 400 and len(rig.model_log()) == n

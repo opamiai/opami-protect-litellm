@@ -80,3 +80,18 @@ uv venv --python 3.12 compat/.venvs/1.114.1
 uv pip install --python compat/.venvs/1.114.1/bin/python "litellm[proxy]==1.114.1" httpx cryptography
 compat/.venvs/1.114.1/bin/python compat/run.py
 ```
+
+## Anthropic Messages route (21 Dec 2026, LiteLLM 1.113.6)
+
+Same rig, Python 3.13, macOS arm64, with a model `anthropic/fake-model` pointed at the stand-in's `/v1/messages`. All 33 other checks of the protect run and the 5 checks of monitor mode passed on 1.113.6 too.
+
+| Route | Check | 1.113.6 |
+|---|---|---|
+| messages | plain answer restored | PASS |
+| messages | streamed answer restored, no half label, events in order | PASS |
+| messages | tool_use input restored | PASS |
+| messages | streamed tool_use input restored | PASS |
+| messages | second turn after a streamed answer sends only the new text | PASS |
+| messages | API down: request fails closed | PASS |
+
+With the plugin of 0.2.0 the three streamed checks fail: the answer and the tool input reach the client with their labels.
