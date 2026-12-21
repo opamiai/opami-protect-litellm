@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 - 2026-12-21
 
 - **Anthropic Messages API (`/v1/messages`), the route Claude Code uses:** streamed answers are now restored, text and tool input, with the same holdback as on the other routes, from the raw server-sent event bytes LiteLLM passes on (frames, labels and characters can be cut anywhere between two reads). What a content block holds back is released just before its `content_block_stop`. Before, LiteLLM ran its own check-only path for these streams and the answer reached the client with its labels. The plugin now sets LiteLLM's `mask_response_content`, which is what makes LiteLLM hand it these streams.
 - Thinking blocks are passed on unchanged: the provider signs them.

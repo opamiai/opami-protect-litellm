@@ -31,7 +31,7 @@ OPAMI_MODE (protect, the default, or monitor: detect and count, send the origina
 OPAMI_MONITOR_ON_ERROR (allow, the default, or block: what monitor mode does when Opami Protect fails),
 OPAMI_ATTACHMENTS (allow or block: what to do with files and images, which cannot be masked).
 """
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 import argparse
 import asyncio

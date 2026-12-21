@@ -13,7 +13,7 @@ docker compose up --build -d
 
 The first build installs LiteLLM and takes a few minutes. The gateway listens on `127.0.0.1:4000` only.
 
-The plugin is installed from PyPI by version (`opami-protect-litellm[redis]==0.2.0`, set in `litellm/Dockerfile`). To use the plugin file of this repository instead:
+The plugin is installed from PyPI by version (`opami-protect-litellm[redis]==0.2.1`, set in `litellm/Dockerfile`). To use the plugin file of this repository instead:
 
 ```shell
 docker compose -f docker-compose.yml -f docker-compose.local.yml up --build -d
