@@ -126,13 +126,14 @@ def note_spellings(table, texts, seen):
     if not labels:
         return
 
-    def pattern(s):
-        before = "" if re.match(f"[{UNSPACED}]", s[0]) else f"(?<!{JOINED})"
-        after = "" if re.match(f"[{UNSPACED}]", s[-1]) else f"(?!{JOINED})"
-        return before + re.escape(s) + after
-
-    # longest first, so that "Ana" is not found inside "Ana Silva"
-    rx = re.compile("|".join(map(pattern, sorted(labels, key=len, reverse=True))))
+    # longest first, so that "Ana" is not found inside "Ana Silva"; grouped by first character, and the two
+    # checks around the whole group: inside every name they made the search many times slower
+    groups = {}
+    for name in sorted(labels, key=len, reverse=True):
+        groups.setdefault(name[0], []).append(re.escape(name[1:]))
+    names = "|".join(f"{re.escape(c)}(?:{'|'.join(rest)})" for c, rest in groups.items())
+    first = "".join(map(re.escape, groups))
+    rx = re.compile(f"(?=[{first}])(?:(?<!{JOINED})|(?=[{UNSPACED}]))(?:{names})(?:(?!{JOINED})|(?<=[{UNSPACED}]))")
     for text in texts:
         for found in rx.findall(text):
             seen.setdefault(labels[found], found)

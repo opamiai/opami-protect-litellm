@@ -2150,6 +2150,15 @@ def test_a_name_in_running_text_without_spaces_is_found_as_typed():
     assert typed == {}
 
 
+def test_the_spelling_search_is_quick_with_many_names_and_a_long_history():
+    table = {"entries": [{"placeholder": f"[PERSON_{i}]", "text": f"Name{i} Silva", "type": "person.name.full"} for i in range(200)]}
+    texts = [("a line about the order and the delivery date, then Name7 Silva. " * 16)[:1000]] * 200
+    import time
+    start, seen = time.process_time(), {}  # processor time: a busy machine does not count against it
+    note_spellings(table, texts, seen)
+    assert time.process_time() - start < 0.2 and seen == {"[PERSON_7]": "Name7 Silva"}
+
+
 def test_a_setting_in_the_config_beats_the_environment_also_when_it_is_off():
     os.environ["OPAMI_HIDE_SYSTEM_VALUES"] = "on"
     try:
