@@ -80,37 +80,62 @@ def restore(text, values):
 
 
 def caller_texts(request_data):
-    """The texts of a request the caller can see, in order: user, assistant and tool texts, as sent. Not the system or
-    developer prompt (also not `system` of Anthropic or `instructions` of Responses, which are never read here)."""
-    def strings(value):
+    """The texts of a request the caller can see, in order, as two lists: what user messages say, and the rest
+    (assistant and tool texts, tool results inside a user message included). Not the system or developer prompt
+    (also not `system` of Anthropic or `instructions` of Responses, which are never read here)."""
+    typed, other = [], []
+
+    def walk(value, into):
         if isinstance(value, str):
-            yield value
-        elif isinstance(value, (list, dict)):
-            for v in value.values() if isinstance(value, dict) else value:
-                yield from strings(v)
+            into.append(value)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v, into)
+        elif isinstance(value, dict):
+            kind = str(value.get("type"))
+            into = other if kind.endswith(("tool_result", "tool_use", "_output", "_call")) else into
+            for v in value.values():
+                walk(v, into)
 
     for field in ("messages", "input", "prompt"):
         items = request_data.get(field)
         for m in items if isinstance(items, list) else [items]:
             if isinstance(m, str):
-                yield m
+                typed.append(m)
             elif isinstance(m, dict) and m.get("role") not in ("system", "developer"):
+                kind = str(m.get("type"))
+                # an item of Responses with no role is the user's input, unless it is a call, its result or reasoning
+                mine = m.get("role") == "user" or (m.get("role") is None and kind in ("None", "message", "input_text"))
                 for name in ("content", "output", "arguments", "text", "tool_calls", "function_call"):
-                    yield from strings(m.get(name))
+                    walk(m.get(name), typed if mine else other)
+    return typed, other
 
 
-def note_spellings(table, texts, typed):
-    """Adds to `typed` (label -> spelling) the first spelling of each label that stands in `texts`, as whole words."""
+# scripts written without spaces between words: Thai, Japanese kana, Chinese characters
+UNSPACED = "\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\U00020000-\U0003ffff"
+# a word character that runs on from a spelling: any, except of those scripts
+JOINED = rf"[^\W{UNSPACED}]"
+
+
+def note_spellings(table, texts, seen):
+    """Adds to `seen` (label -> spelling) the first spelling of each label that stands in `texts`, as whole words.
+    In a script written without spaces, and next to one, no space is needed around it."""
     labels = {}
     for e in (table or {}).get("entries") or []:
         labels.setdefault(e["text"], e["placeholder"])
     if not labels:
         return
+
+    def pattern(s):
+        before = "" if re.match(f"[{UNSPACED}]", s[0]) else f"(?<!{JOINED})"
+        after = "" if re.match(f"[{UNSPACED}]", s[-1]) else f"(?!{JOINED})"
+        return before + re.escape(s) + after
+
     # longest first, so that "Ana" is not found inside "Ana Silva"
-    rx = re.compile(r"(?<!\w)(?:%s)(?!\w)" % "|".join(map(re.escape, sorted(labels, key=len, reverse=True))))
+    rx = re.compile("|".join(map(pattern, sorted(labels, key=len, reverse=True))))
     for text in texts:
         for found in rx.findall(text):
-            typed.setdefault(labels[found], found)
+            seen.setdefault(labels[found], found)
 
 
 def holdback(text):
@@ -585,7 +610,9 @@ class OpamiProtect(CustomGuardrail):
         if self.on_error == "allow" and breaker == "off":  # the breaker is what bounds how long allow may run
             raise ValueError("Opami Protect: OPAMI_ON_ERROR=allow needs OPAMI_BREAKER=on: the breaker times the outage that OPAMI_ALLOW_MAX_SECONDS limits")
         # "on": a value that stands only in the system or developer prompt is not put back, its label stays
-        hide = str(kwargs.pop("hide_system_values", None) or env("OPAMI_HIDE_SYSTEM_VALUES") or "off").lower()
+        hide = kwargs.pop("hide_system_values", None)
+        # not `or`: YAML reads a bare off as False, and a setting in the config beats the environment
+        hide = str(env("OPAMI_HIDE_SYSTEM_VALUES") or "off" if hide in (None, "") else hide).lower()
         if hide not in ("on", "off", "true", "false"):  # YAML reads a bare on and off as true and false
             raise ValueError("Opami Protect: OPAMI_HIDE_SYSTEM_VALUES must be on or off")
         self.hide_system_values = hide in ("on", "true")
@@ -795,7 +822,8 @@ class OpamiProtect(CustomGuardrail):
         if "m" in pointer:
             memory["msgs"] = dict(list(memory["msgs"].items())[:pointer["m"]])
         # no "y": the pointer was written before spellings were kept, none was known there
-        memory["typed"] = dict(list((memory.get("typed") or {}).items())[:pointer.get("y", 0)])
+        for name, at in (("typed", "y"), ("seen", "z")):
+            memory[name] = dict(list((memory.get(name) or {}).items())[:pointer.get(at, 0)])
         memory["tip"] = []
         return self._key("c", ident.owner, ident.who, os.urandom(8).hex()), memory
 
@@ -805,7 +833,8 @@ class OpamiProtect(CustomGuardrail):
         memory["o"], memory["tip"] = self._tag(ident), [*same, key]
         await self.store.save(conv, memory)
         await self.store.save(key, {"ptr": conv, "e": len((memory.get("table") or {}).get("entries") or []),
-                                    "m": len(memory["msgs"]), "y": len(memory.get("typed") or {}), "o": self._tag(ident)})
+                                    "m": len(memory["msgs"]), "y": len(memory.get("typed") or {}),
+                                    "z": len(memory.get("seen") or {}), "o": self._tag(ident)})
 
     async def _link_response(self, ident, response_id, state):
         """The next request of a Responses API conversation names this answer in previous_response_id:
@@ -818,9 +847,10 @@ class OpamiProtect(CustomGuardrail):
                 await self._link(ident, self._response_key(ident, response_id), state["conv"], memory, same=[state["entry"]])
 
     def _restore_values(self, memory, shown):
-        """label -> what the caller gets back for it, only for the labels in `shown`: the caller's own spelling, else
-        (unless hide_system_values) the first spelling seen."""
+        """label -> what the caller gets back for it, only for the labels in `shown`: the spelling of a user message,
+        else of another text the caller sent, else (unless hide_system_values) the first spelling seen."""
         values = {} if self.hide_system_values else values_of(memory["table"])
+        values.update(memory.get("seen") or {})
         values.update(memory.get("typed") or {})
         return {k: v for k, v in values.items() if k in set(shown)}
 
@@ -1273,7 +1303,8 @@ class OpamiProtect(CustomGuardrail):
                     _deadline.reset(token)
                 if not self.monitor:  # the labels this conversation has shown to the model: all an MCP call may restore
                     memory["shown"] = sorted(set(memory.get("shown") or []) | shown)
-                    note_spellings(memory["table"], caller_texts(request_data), memory.setdefault("typed", {}))
+                    for name, said in zip(("typed", "seen"), caller_texts(request_data)):
+                        note_spellings(memory["table"], said, memory.setdefault(name, {}))
                 if named:
                     memory["o"] = self._tag(ident)
                     await self.store.save(conv, memory)

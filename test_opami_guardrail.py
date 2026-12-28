@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
 os.environ.setdefault("OPAMI_API_KEY", "opk_test")
-from opami_guardrail import OpamiProtect, __version__, holdback, restore, split_text, values_of
+from opami_guardrail import OpamiProtect, __version__, _get, holdback, note_spellings, restore, split_text, values_of
 
 NAMES = {"Marta Kowalczyk": "person.name.full", "Henrik Solberg": "person.name.full", "marta@example.com": "contact.email"}
 WORD = {"person.name.full": "PERSON", "contact.email": "EMAIL"}
@@ -1864,7 +1864,7 @@ def test_the_text_of_an_embedded_resource_in_an_mcp_result_is_masked_and_a_binar
         out = asyncio.run(g.async_post_mcp_tool_call_hook(dict(meta), resp, None, None))
         blocks = out.mcp_tool_call_response
         assert blocks[1]["resource"]["text"] == "The manager is [PERSON_2]." and "Henrik" not in json.dumps(blocks[1])
-        assert (blocks[2]["type"] == "text") == (setting == "block")        # binary: removed with block, as it is with allow
+        assert (_get(blocks[2], "type") == "text") == (setting == "block")        # binary: removed with block, as it is with allow
     # the API being down: the resource is replaced, never passed on
     g = OpamiProtect(api_key="opk_test")
     stub_health(g)
@@ -1875,7 +1875,7 @@ def test_the_text_of_an_embedded_resource_in_an_mcp_result_is_masked_and_a_binar
     g.http.post = down
     resp = NS(mcp_tool_call_response=[resource_block("The manager is Henrik Solberg.")])
     out = quick(lambda: asyncio.run(g.async_post_mcp_tool_call_hook(dict(meta), resp, None, None)))
-    assert out.mcp_tool_call_response[0]["type"] == "text" and "Henrik" not in json.dumps(out.mcp_tool_call_response)
+    assert _get(out.mcp_tool_call_response[0], "type") == "text" and "Henrik" not in str(out.mcp_tool_call_response)  # an object when mcp is installed
     # monitor mode leaves it alone, and so does a guardrail that was not chosen for the call
     g = plugin()
     g.monitor = True
@@ -2077,6 +2077,87 @@ def test_an_mcp_call_gets_the_real_value_unless_system_values_are_hidden():
         g = ana_plugin(hide_system_values=hide)
         ask(g, [SYSTEM, user(question)], litellm_session_id="s")
         assert mcp_call(g, ["[PERSON_1]"], "request", session="s") == [want], (hide, question)
+
+
+def route_turn(g, route, history, stream, **extra):
+    """One call on a route, `history` being (role, text) pairs, role "tool" for a tool result: what the caller gets."""
+    system, answer = SYSTEM["content"], "[PERSON_1]."
+    if route == "chat":
+        messages = [SYSTEM] + [{"role": r, "content": t} for r, t in history]
+        body = {"messages": messages}
+    elif route == "messages":
+        messages = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": t}]} if r == "tool"
+                    else {"role": r, "content": t} for r, t in history]
+        body = {"system": system, "messages": messages}
+    else:
+        body = {"instructions": system, "input": [{"type": "function_call_output", "call_id": "c", "output": t} if r == "tool"
+                                                  else {"role": r, "content": t} for r, t in history]}
+    req = {**body, "metadata": {"user_api_key_hash": "k1"}, "litellm_call_id": os.urandom(4).hex(), "stream": stream, **extra}
+
+    async def go():
+        await g.apply_guardrail({"texts": [system] + [t for _, t in history]}, req, "request")
+        if not stream:
+            return (await g.apply_guardrail({"texts": [answer]}, req, "response"))["texts"][0]
+        parts = [answer[i:i + 3] for i in range(0, len(answer), 3)]
+        if route == "chat":
+            got = await run_stream(g, [chunk(content=p) for p in parts] + [chunk(finish="stop")], req)
+            return "".join(c.choices[0].delta.content or "" for c in got)
+        if route == "messages":
+            got = await run_stream(g, anthropic_stream(answer, "{}", "x"), req)
+            return "".join(e["delta"].get("text", "") for e in sse_events(got) if e["type"] == "content_block_delta")
+        events = [{"type": "response.output_text.delta", "item_id": "i", "delta": p} for p in parts]
+        got = await run_stream(g, events + [{"type": "response.output_text.done", "item_id": "i", "text": answer}], req)
+        return "".join(e["delta"] for e in got if e["type"].endswith(".delta"))
+    return asyncio.run(go())
+
+
+ROUTES = [(route, stream) for route in ("chat", "messages", "responses") for stream in (False, True)]
+
+
+def test_a_spelling_the_user_types_later_replaces_the_one_an_answer_or_a_tool_result_showed():
+    first = [("user", "Who is on file?")]
+    for route, stream in ROUTES:
+        for session in (None, "s"):
+            extra = {"litellm_session_id": session} if session else {}
+            g = ana_plugin()
+            assert route_turn(g, route, first, stream, **extra) == "Ana Silva."
+            second = first + [("assistant", "Ana Silva."), ("user", "Who is Ana?")]
+            assert route_turn(g, route, second, stream, **extra) == "Ana.", (route, stream, session)
+            assert route_turn(g, route, second + [("assistant", "Ana."), ("user", "Since when?")], stream, **extra) == "Ana."
+        # a tool result comes first; a history that 0.2.1 answered; a greeting with the long name
+        for history in ([("user", "Look it up."), ("tool", "Ana Silva"), ("user", "Who is Ana?")],
+                        [("user", "Hi."), ("assistant", "Hello Ana Silva"), ("user", "I am Ana")]):
+            for hide in ("off", "on"):
+                assert route_turn(ana_plugin(hide_system_values=hide), route, history, stream) == "Ana.", (route, history)
+        g = ana_plugin()
+        assert route_turn(g, route, [("user", "Look it up."), ("tool", "Ana Silva")], stream) == "Ana Silva."
+        assert route_turn(g, route, [("user", "Look it up."), ("tool", "Ana Silva"), ("user", "Who is Ana?")], stream) == "Ana."
+        # a fork after an answer that showed the long name
+        g = ana_plugin()
+        shared = first + [("assistant", "Ana Silva.")]
+        route_turn(g, route, first, stream)
+        assert route_turn(g, route, shared + [("user", "Since when?")], stream) == "Ana Silva."
+        assert route_turn(g, route, shared + [("user", "Who is Ana?")], stream) == "Ana."
+
+
+def test_a_name_in_running_text_without_spaces_is_found_as_typed():
+    for name, sentence in (("张伟", "张伟是谁？"), ("さくら", "今日はさくらさんに会う"), ("สมชาย", "คุณสมชายอยู่ไหน"), ("Ana", "Ana是谁？")):
+        typed = {}
+        note_spellings({"entries": [{"placeholder": "[PERSON_1]", "text": name}]}, [sentence], typed)
+        assert typed == {"[PERSON_1]": name}, sentence
+    typed = {}
+    note_spellings({"entries": [{"placeholder": "[PERSON_1]", "text": "Ana"}]}, ["Banana, Anabel"], typed)
+    assert typed == {}
+
+
+def test_a_setting_in_the_config_beats_the_environment_also_when_it_is_off():
+    os.environ["OPAMI_HIDE_SYSTEM_VALUES"] = "on"
+    try:
+        assert ana_plugin().hide_system_values
+        assert not ana_plugin(hide_system_values=False).hide_system_values  # YAML reads a bare off as False
+        assert not ana_plugin(hide_system_values="off").hide_system_values
+    finally:
+        del os.environ["OPAMI_HIDE_SYSTEM_VALUES"]
 
 
 if __name__ == "__main__":
