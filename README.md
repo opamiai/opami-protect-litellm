@@ -27,9 +27,12 @@ The plugin works only where LiteLLM runs guardrails: chat completions, messages,
 
 - `vector_store_ids`: on the request, on any tool whatever its type, or in the model's settings in `config.yaml`
 - a `file_search` tool, on the request or in the model's settings
-- an MCP tool this proxy runs itself (`"server_url": "litellm_proxy/..."`, or the address of one of its own MCP servers), even when the `mode` has the MCP events
+- an MCP tool this proxy runs itself (`"server_url": "litellm_proxy/..."`, or the address of one of its own MCP servers) while `post_mcp_call` is not in the `mode`
+- web search, when `websearch_interception` is on (also `web_search_options`)
+- the `code_interpreter` tool, when `code_interpreter_interception` is on
+- a LiteLLM skill (`container.skills` with a `litellm_skill_` id, or the `litellm_code_execution` tool). We could not test skills, because they need a code sandbox, so the plugin refuses them
 
-It looks for them in `tools`, in `extra_body`, and in `input` items of type `additional_tools` or `configuration_update`. To use MCP tools, run them from your application and send the results in the next request, or call them through the gateway (see "MCP tool calls").
+It looks for them in `tools`, in `extra_body`, and in `input` items of type `additional_tools` or `configuration_update`. MCP tools the proxy runs are allowed with the MCP modes: add `post_mcp_call` to `mode`, so their results are masked, and `pre_mcp_call`, so the tools get the real values (see "MCP tool calls").
 
 To switch off most of them, give your applications [virtual keys](https://docs.litellm.ai/docs/proxy/virtual_keys) that name the routes they may call (this needs LiteLLM's database). The master key is not limited by this.
 

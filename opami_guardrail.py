@@ -40,6 +40,7 @@ import contextvars
 import copy
 import hashlib
 import hmac
+import importlib
 import json
 import logging
 import os
@@ -660,16 +661,53 @@ async def _proxy_runs(mcp_tools):
     return any(await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(mcp_tools))
 
 
-async def _unchecked_tools(request_data):
+def _intercepts(module, name):
+    """Whether this LiteLLM is set to run a kind of tool itself, through one of its interception callbacks."""
+    try:
+        logger = getattr(importlib.import_module(f"litellm.integrations.{module}.handler"), name)
+    except (ImportError, AttributeError):
+        return False
+    import litellm
+    return litellm.logging_callback_manager.callback_is_active(logger)
+
+
+def _is_web_search(tool):
+    from litellm.integrations.websearch_interception import tools as ws
+    return isinstance(tool, dict) and (ws.is_web_search_tool(tool) or ws.is_web_search_tool_responses(tool))
+
+
+def _run_by_the_proxy(request_data, tools):
+    """What LiteLLM itself would run for this request, giving the model a result no guardrail sees, or None."""
+    parts = _request_parts(request_data)
+    asked = any(part.get("web_search_options") is not None for part in parts)
+    if (asked or tools) and _intercepts("websearch_interception", "WebSearchInterceptionLogger") and (
+            asked or any(map(_is_web_search, tools))):
+        return "web search"
+    if any(_get(t, "type") == "code_interpreter" for t in tools) and _intercepts(
+            "code_interpreter_interception", "CodeInterpreterInterceptionLogger"):
+        return "the code_interpreter tool"
+    # LiteLLM's skills run code in a sandbox of their own
+    skills = [s for part in parts for s in (_get(part.get("container"), "skills") or [])]
+    if any(_get(_get(t, "function") or t, "name") == "litellm_code_execution" for t in tools) or any(
+            str(_get(s, "skill_id")).startswith("litellm_skill_") for s in skills):
+        return "a LiteLLM skill"
+    return None
+
+
+async def _unchecked_tools(request_data, mcp_results_checked):
     """Why this request would give the model text no guardrail saw, or None."""
     tools = _offered_tools(request_data)
     if any(part.get("vector_store_ids") for part in _request_parts(request_data) + tools if isinstance(part, dict)) or any(
             _get(t, "type") == "file_search" for t in tools):
         return ("the request uses file_search or vector_store_ids: LiteLLM would search the documents itself "
                 "and give what it finds to the model unmasked")
+    ran = _run_by_the_proxy(request_data, tools)
+    if ran:
+        return f"this proxy would run {ran} itself and give the model a result that cannot be checked"
     mcp = [t for t in tools if _get(t, "type") == "mcp"]
-    if mcp and await _proxy_runs(mcp):
-        return "the request has MCP tools this proxy runs itself, and it cannot check their results"
+    if mcp and not mcp_results_checked and await _proxy_runs(mcp):
+        return ("the request has MCP tools this proxy runs itself, and their results would not be checked: add post_mcp_call "
+                "to the guardrail's `mode` (and pre_mcp_call, so the tools get the real values)")
     return None
 
 
@@ -1429,9 +1467,20 @@ class OpamiProtect(CustomGuardrail):
                     self.stats_warned = time.monotonic()
                     log.warning("Opami Protect: the counters could not be written to the store and were dropped (%s)", type(e).__name__)
 
+    def _checks_mcp_results(self, request_data):
+        """Whether LiteLLM will ask this guardrail about the results of this request's MCP tools. Asks the parent: our own
+        should_run_guardrail would note the request as an MCP call."""
+        if self.mcp_broken:
+            return False
+        parent = getattr(super(), "should_run_guardrail", None)
+        if parent is None:
+            return "post_mcp_call" in _modes(getattr(self, "event_hook", None))
+        event = getattr(GuardrailEventHooks, "post_mcp_call", None)
+        return event is not None and bool(parent(data=request_data, event_type=event))
+
     async def _refuse_unchecked_tools(self, request_data):
         if not self.monitor:
-            why = await _unchecked_tools(request_data)
+            why = await _unchecked_tools(request_data, self._checks_mcp_results(request_data))
             if why:
                 raise self._refuse(why)
 

@@ -2351,10 +2351,12 @@ def test_a_redis_error_is_told_as_our_own_refusal_with_its_type_only():
         raise AssertionError("not refused")
 
 
-def refusal(request, monitor=False, hook="apply"):
+def refusal(request, monitor=False, hook="apply", modes=None, mcp_broken=False):
     """What the plugin says when it refuses this request, or "" when it lets it through."""
     g = plugin()
-    g.monitor = monitor
+    g.monitor, g.mcp_broken = monitor, mcp_broken
+    if modes:
+        g.event_hook, g.default_on = modes, True
     req = {"messages": [], "metadata": {}, **request}
     go = (g.apply_guardrail({"texts": ["salary?"]}, req, "request") if hook == "apply" else
           g.async_scan_request_attachments(req) if hook == "scan" else g.async_pre_call_deployment_hook(req, None))
@@ -2379,7 +2381,7 @@ def test_every_tool_a_request_defines_is_looked_at():
         assert refusal(request) == "", request
 
 
-def test_mcp_tools_the_proxy_runs_are_refused_wherever_they_are_defined():
+def test_mcp_tools_the_proxy_runs_are_allowed_only_when_their_results_are_masked():
     import opami_guardrail as m
 
     async def runs(tools):
@@ -2389,11 +2391,41 @@ def test_mcp_tools_the_proxy_runs_are_refused_wherever_they_are_defined():
     try:
         ours = {"type": "mcp", "server_url": "litellm_proxy/mcp/crm"}
         for request in ({"tools": [ours]}, {"input": [{"type": "additional_tools", "tools": [ours]}]}, {"extra_body": {"tools": [ours]}}):
-            assert "MCP tools" in refusal(request), request
+            for modes in (["pre_call", "post_call"], ["pre_call", "post_call", "pre_mcp_call"]):
+                assert "add post_mcp_call" in refusal(request, modes=modes), (request, modes)
+            for modes in (["pre_call", "post_call", "pre_mcp_call", "post_mcp_call"], ["pre_call", "post_mcp_call"]):
+                for hook in ("apply", "scan", "deployment"):
+                    assert refusal(request, modes=modes, hook=hook) == "", (request, modes, hook)
+        assert refusal({"tools": [ours]}, modes=["pre_call", "post_mcp_call"], mcp_broken=True)
         assert refusal({"tools": [{"type": "mcp", "server_url": "https://mcp.example.com"}]}) == ""
         assert refusal({"tools": [ours]}, monitor=True) == ""
     finally:
         m._proxy_runs = real
+
+
+def test_tools_that_litellm_runs_itself_are_refused():
+    import opami_guardrail as m
+    on = set()
+    real = getattr(m, "_intercepts", None), getattr(m, "_is_web_search", None)
+    m._intercepts = lambda module, name: module in on
+    m._is_web_search = lambda t: str(t.get("type")).startswith("web_search")
+    search, code = {"tools": [{"type": "web_search"}]}, {"tools": [{"type": "code_interpreter"}]}
+    options = {"web_search_options": {}}
+    skills = ({"tools": [{"type": "function", "function": {"name": "litellm_code_execution"}}]},
+              {"container": {"skills": [{"skill_id": "litellm_skill_1"}]}},
+              {"extra_body": {"container": {"skills": [{"skill_id": "litellm_skill_1"}]}}})
+    try:
+        for request in (search, code, options):
+            assert refusal(request) == "", request  # LiteLLM is not set to run them: the provider does
+        on.update({"websearch_interception", "code_interpreter_interception"})
+        for request, named in ((search, "web search"), (options, "web search"), (code, "code_interpreter"),
+                               *((r, "skill") for r in skills)):
+            for hook in ("apply", "scan", "deployment"):
+                said = refusal(request, hook=hook)
+                assert named in said and "cannot be checked" in said, (request, hook, said)
+        assert refusal({"container": {"skills": [{"skill_id": "pptx"}]}, "tools": [{"type": "function"}]}) == ""
+    finally:
+        m._intercepts, m._is_web_search = real
 
 
 def test_a_store_or_tool_set_on_the_model_is_refused_when_litellm_picks_the_model():
