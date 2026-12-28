@@ -2532,11 +2532,11 @@ def test_a_callers_own_fallbacks_may_name_models_only():
 
 
 def test_only_a_whole_base64_data_address_is_left_alone():
-    texts = ["data: Henrik Solberg", "data:\n  owner: Henrik Solberg", "data:text/plain,Henrik Solberg", "data:text/plain;base64,aGk= Henrik Solberg."]
+    texts = ["data: Henrik Solberg", "data:\n  owner: Henrik Solberg", "data:text/plain,Henrik Solberg", "data:text/plain;base64,aGk= Henrik Solberg.", "data:text/plain;base64,Henrik Solberg"]
     items = [{"type": "shell_call_output", "output": [{"stdout": t}]} for t in texts]
-    items.append({"type": "shell_call_output", "output": [{"stdout": "data:image/png;base64,aGVsbG8="}]})
+    items.append({"type": "shell_call_output", "output": [{"stdout": "data:image/png;base64,aGVsbG8gd29ybGQgaGVsbG8gd29ybGQgaGVsbG8="}]})
     out = sent_on(plugin(), {"input": items})["input"]
-    assert "Henrik" not in json.dumps(out) and out[-1]["output"][0]["stdout"] == "data:image/png;base64,aGVsbG8="
+    assert "Henrik" not in json.dumps(out) and out[-1]["output"][0]["stdout"] == "data:image/png;base64,aGVsbG8gd29ybGQgaGVsbG8gd29ybGQgaGVsbG8="
 
 
 def test_protocol_keys_inside_free_objects_are_masked():
@@ -2597,6 +2597,17 @@ def test_a_request_scanned_and_then_masked_has_one_label_table():
     assert sorted([sent[0], marta]) == ["[PERSON_1]", "[PERSON_2]"] and not g.first_pass, (sent, marta)
     back = asyncio.run(g.apply_guardrail({"texts": [marta]}, req, "response"))["texts"]
     assert back == ["Marta Kowalczyk"], back
+    assert "Marta" not in json.dumps(req), req  # LiteLLM logs the request after the answer
+    # an answer that comes without a second pass leaves the request masked too
+    g = plugin()
+    req = {"metadata": {"user_api_key_hash": "k1"}, "messages": [{"role": "user", "content": [json.loads(json.dumps(doc))]}]}
+    req["messages"][0]["content"][0]["source"]["data"] = "Marta Kowalczyk"
+
+    async def scan_then_answer():
+        await g.async_scan_request_attachments(req)
+        await g.apply_guardrail({"texts": ["ok then"]}, req, "response")
+    asyncio.run(scan_then_answer())
+    assert "Marta" not in json.dumps(req) and not g.first_pass, req
     # a text LiteLLM reads after the scan is one the scan replaced already
     out = {"type": "custom_tool_call_output", "call_id": "1", "output": "Marta Kowalczyk"}
     g = plugin()

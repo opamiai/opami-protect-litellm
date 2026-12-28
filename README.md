@@ -8,7 +8,7 @@ What it does:
 - **What the conversation already knows is masked the same way everywhere.** A name seen once keeps its label in every later message, even when the detector types it differently that time or misses it.
 - **Short forms follow the full name.** "Marta" takes the label of "Marta Kowalczyk", "Mr Solberg" that of "Henrik Solberg", when exactly one known name matches. If two names match, the short form gets a label of its own.
 - **Answers come back with the real values**, streamed answers included, and so do the arguments of the tool calls your application receives.
-- **Only new text is sent to Opami Protect.** Messages the plugin has already masked are served from its memory, and the model's own answers are never sent. You are billed for new text only.
+- **Only new text is sent to Opami Protect.** Messages the plugin has already masked are served from its memory, and the model's own answers are never sent. You are billed for new text, with one exception: a request with no text in a user or assistant message, but with a system prompt or tool result beside a document or tool call, has that document or tool call sent, and billed, twice.
 - **Opami keeps no text. It logs request facts: time, size and status.** The table of labels and the masked messages stay in your gateway: in memory, or encrypted in your own Redis. With each new text the plugin sends the conversation's table to the Opami Protect API, which names the labels and returns the updated table. The API keeps no text of it.
 
 It does not catch everything, and we show how much on [OpamiBench](https://bench.opami.ai/opamibench/). Labels are pseudonymisation, not anonymity: what the detector misses stays in the text, and the rest of the text can still identify a person.

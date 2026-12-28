@@ -182,7 +182,7 @@ def _has_attachment(request_data):
 
 # Responses input items left as they are: messages (LiteLLM reads their text), signed or encrypted reasoning,
 # references and tool definitions. Every other item is a tool call, a tool output or a type we do not know.
-_DATA_URL_RX = re.compile(r"data:[\w.+-]+/[\w.+-]+(;[\w.+=-]+)*;base64,[A-Za-z0-9+/=_\s-]*\Z")
+_DATA_URL_RX = re.compile(r"data:(image|audio|video|application)/[\w.+-]+(;[\w.+=-]+)*;base64,[A-Za-z0-9+/=_-]{32,}\Z")
 _ID_RX = re.compile(r"[a-z]+(_[a-z]+)*[_-][A-Za-z0-9]{8,}\Z")
 _WORD_RX = re.compile(r"[a-z][a-z0-9_]{1,40}\Z")
 _FREE = ("arguments", "attributes", "error", "env", "input")
@@ -1603,8 +1603,13 @@ class OpamiProtect(CustomGuardrail):
         return was
 
     async def _apply(self, inputs, request_data, input_type, logging_obj, mcp):
-        was = self._put_back(request_data)  # also on the answer: nothing is kept longer than that
-        if was and input_type == "request" and inputs.get("texts"):  # LiteLLM may have read some of them after the scan
+        if input_type == "request":
+            was = self._put_back(request_data)
+        else:  # the answer: only forget, the request keeps its labels (LiteLLM's log callbacks share its objects)
+            was, done = {}, self.first_pass.pop(id(request_data), None)
+            if done:
+                done[2].cancel()
+        if was and inputs.get("texts"):  # LiteLLM may have read some of them after the scan
             inputs["texts"] = [was.get(t, t) if isinstance(t, str) else t for t in inputs["texts"]]
         if mcp:
             return await self._apply_mcp(inputs, request_data, input_type, logging_obj)
