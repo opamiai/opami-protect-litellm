@@ -699,15 +699,15 @@ async def _unchecked_tools(request_data, mcp_results_checked):
     tools = _offered_tools(request_data)
     if any(part.get("vector_store_ids") for part in _request_parts(request_data) + tools if isinstance(part, dict)) or any(
             _get(t, "type") == "file_search" for t in tools):
-        return ("the request uses file_search or vector_store_ids: LiteLLM would search the documents itself "
-                "and give what it finds to the model unmasked")
+        return ("the request uses file_search or vector_store_ids: what such a search finds would reach the model "
+                "unmasked, and the plugin cannot check it")
     ran = _run_by_the_proxy(request_data, tools)
     if ran:
         return f"this proxy would run {ran} itself and give the model a result that cannot be checked"
     mcp = [t for t in tools if _get(t, "type") == "mcp"]
     if mcp and not mcp_results_checked and await _proxy_runs(mcp):
         return ("the request has MCP tools this proxy runs itself, and their results would not be checked: add post_mcp_call "
-                "to the guardrail's `mode` (and pre_mcp_call, so the tools get the real values)")
+                "to the guardrail's `mode` (such a tool receives labels, not the real values)")
     return None
 
 
@@ -864,7 +864,8 @@ class OpamiProtect(CustomGuardrail):
         self.anon = os.urandom(16).hex()  # keeps callers with no key apart from every other process's
         self.warned = False
         restore_for = _setting(kwargs, "mcp_restore", "OPAMI_MCP_RESTORE", "all")
-        # which MCP tools may receive real values in their arguments: all, none, or exact pairs `server/tool`,
+        # which MCP tools your application calls through the gateway may receive real values in their arguments (tools
+        # the proxy runs itself receive labels): all, none, or exact pairs `server/tool`,
         # a whole server `server/*`, or a tool of any server `*/tool`. No other form.
         self._reading = "OPAMI_MCP_RESTORE"
         self.mcp_restore = self._parse_restore(restore_for)

@@ -7,7 +7,7 @@ What it does:
 - **One label per person, company or project for the whole conversation.** `[PERSON_1]` in the first message is the same person in the twentieth, from the first call to the last.
 - **What the conversation already knows is masked the same way everywhere.** A name seen once keeps its label in every later message, even when the detector types it differently that time or misses it.
 - **Short forms follow the full name.** "Marta" takes the label of "Marta Kowalczyk", "Mr Solberg" that of "Henrik Solberg", when exactly one known name matches. If two names match, the short form gets a label of its own.
-- **Answers come back with the real values**, streamed answers included, and tool-call arguments too.
+- **Answers come back with the real values**, streamed answers included, and so do the arguments of the tool calls your application receives.
 - **Only new text is sent to Opami Protect.** Messages the plugin has already masked are served from its memory, and the model's own answers are never sent. You are billed for new text only.
 - **Opami keeps no text. It logs request facts: time, size and status.** The table of labels and the masked messages stay in your gateway: in memory, or encrypted in your own Redis. With each new text the plugin sends the conversation's table to the Opami Protect API, which names the labels and returns the updated table. The API keeps no text of it.
 
@@ -26,13 +26,13 @@ The plugin works only where LiteLLM runs guardrails: chat completions, messages,
 **Documents and tools LiteLLM runs itself.** LiteLLM can search your documents and run MCP tools on its own, and give what comes back to the model. In protect mode the plugin refuses a request that has any of these:
 
 - `vector_store_ids`: on the request, on any tool whatever its type, or in the model's settings in `config.yaml`
-- a `file_search` tool, on the request or in the model's settings
+- a `file_search` tool, on the request or in the model's settings, also one the provider runs itself: we cannot check what it finds
 - an MCP tool this proxy runs itself (`"server_url": "litellm_proxy/..."`, or the address of one of its own MCP servers) while `post_mcp_call` is not in the `mode`
 - web search, when `websearch_interception` is on (also `web_search_options`)
 - the `code_interpreter` tool, when `code_interpreter_interception` is on
 - a LiteLLM skill (`container.skills` with a `litellm_skill_` id, or the `litellm_code_execution` tool). We could not test skills, because they need a code sandbox, so the plugin refuses them
 
-It looks for them in `tools`, in `extra_body`, and in `input` items of type `additional_tools` or `configuration_update`. MCP tools the proxy runs are allowed with the MCP modes: add `post_mcp_call` to `mode`, so their results are masked, and `pre_mcp_call`, so the tools get the real values (see "MCP tool calls").
+It looks for them in `tools`, in `extra_body`, and in `input` items of type `additional_tools` or `configuration_update`. MCP tools the proxy runs are allowed with `post_mcp_call` in `mode`, which masks their results. Such a tool receives labels (`[PERSON_1]`), not the real values. Real values reach only tools that your own application runs, or calls through the gateway (see "MCP tool calls").
 
 To switch off most of them, give your applications [virtual keys](https://docs.litellm.ai/docs/proxy/virtual_keys) that name the routes they may call (this needs LiteLLM's database). The master key is not limited by this.
 
@@ -127,7 +127,7 @@ Set these as environment variables on the gateway.
 | `OPAMI_BREAKER` | `on` | `on` stops calling the API for 30 seconds after 5 requests in a row could not reach it, then lets one request through to test it. `off` always tries. |
 | `OPAMI_ALLOW_MAX_SECONDS` | `300` | With `OPAMI_ON_ERROR=allow`: after the breaker has been open this long, requests are refused again until the API answers. |
 | `OPAMI_HIDE_SYSTEM_VALUES` | `off` | `on` keeps the label for a value that stands only in the system or developer prompt, instead of putting the value into the answer. See Limits. |
-| `OPAMI_MCP_RESTORE` | `all` | Which MCP tools may receive real values in their arguments: `all`, `none`, or a comma list of `server/tool`, `server/*` and `*/tool`. See "MCP tool calls". |
+| `OPAMI_MCP_RESTORE` | `all` | Which MCP tools your application calls through the gateway may receive real values in their arguments: `all`, `none`, or a comma list of `server/tool`, `server/*` and `*/tool`. See "MCP tool calls". |
 | `OPAMI_ON_ERROR` | `block` | What protect mode does when Opami cannot be reached. `block` refuses the request. `allow` sends it to the model **unmasked**. See "If Opami is unreachable". |
 | `OPAMI_MODE` | `protect` | `protect` masks and restores. `monitor` detects and counts, and sends the original text on. See "See what leaves first". |
 | `OPAMI_MONITOR_ON_ERROR` | `allow` | Monitor mode only: what to do when Opami Protect fails. `allow` lets the request through, `block` refuses it. |
@@ -204,11 +204,13 @@ What masking would have changed
 
 ## MCP tool calls
 
+**Tools the proxy runs itself** (`server_url: litellm_proxy/...` in a model request) receive labels (`[PERSON_1]`), not the real values. 0.2.2 did the same. Their results are masked with `post_mcp_call`. What follows about real values is about MCP calls your own application sends through the gateway.
+
 **Read this first.** Restoring the arguments of a tool call means **the tool receives real personal data**. The model writes the arguments with labels (`[PERSON_1]`), and the plugin puts the real values back before the tool runs. A model that has been manipulated by text in a document, a web page or a tool result can ask for a tool to be called with labels, and the plugin will then hand the real values to that tool. Limit restoring to tools you trust and could give that data to anyway. `OPAMI_MCP_RESTORE` is the server-side control:
 
 | `OPAMI_MCP_RESTORE` | What it does |
 |---|---|
-| `all` (default) | Every MCP tool may receive real values in its arguments. |
+| `all` (default) | Every MCP tool your application calls may receive real values in its arguments. |
 | `none` | No tool does: labels stay in the arguments as they are. Results are still masked. |
 | `crm/lookup_customer,wiki/*,*/search` | Only what is listed. `server/tool` is one tool of one server, `server/*` is a whole server, `*/tool` is a tool of that name on any server. No other form is accepted, and a bad entry stops the gateway at start. |
 
