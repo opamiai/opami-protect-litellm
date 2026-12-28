@@ -182,6 +182,11 @@ def _has_attachment(request_data):
 
 # Responses input items left as they are: messages (LiteLLM reads their text), signed or encrypted reasoning,
 # references and tool definitions. Every other item is a tool call, a tool output or a type we do not know.
+_DATA_URL_RX = re.compile(r"data:[\w.+-]+/[\w.+-]+(;[\w.+=-]+)*;base64,[A-Za-z0-9+/=_\s-]*\Z")
+_ID_RX = re.compile(r"[a-z]+(_[a-z]+)*[_-][A-Za-z0-9]{8,}\Z")
+_WORD_RX = re.compile(r"[a-z][a-z0-9_]{1,40}\Z")
+_FREE = ("arguments", "attributes", "error", "env", "input")
+_FILE_PARTS = ("input_image", "input_file", "computer_screenshot", "image")
 _LEFT_ITEMS = ("message", "reasoning", "compaction", "item_reference", "additional_tools", "configuration_update", "mcp_list_tools")
 # Never masked, at the top of such an item: what the protocol matches on
 _ITEM_KEYS = ("call_id", "name", "status", "role", "server_label", "approval_request_id", "container_id")
@@ -196,15 +201,20 @@ def _unread(request_data):
 
     def add(holder, key, arguments=False):
         value = holder.get(key) if isinstance(holder, dict) else holder[key]
-        if isinstance(value, str) and len(value) > 2 and not value.startswith("data:"):
+        if isinstance(value, str) and (len(value) > 2 or not value.isascii()) and not _DATA_URL_RX.match(value):
             found.append((holder, key, arguments))
 
-    def every(holder, keep=()):
+    def every(holder, keep=None, free=False):
+        top, part = keep is not None, isinstance(holder, dict) and holder.get("type") in _FILE_PARTS
         for key, value in holder.items() if isinstance(holder, dict) else enumerate(holder):
-            if key in keep or key in _OPAQUE_KEYS:
+            if top and (key in keep or key in _OPAQUE_KEYS):
+                continue
+            if not top and not free and isinstance(value, str) and (
+                    part and key in _OPAQUE_KEYS or key == "type" and _WORD_RX.match(value)
+                    or key in ("id", "file_id", "container_id") and _ID_RX.match(value)):
                 continue
             if isinstance(value, (dict, list)):
-                every(value)
+                every(value, free=free or key in _FREE)
             else:
                 add(holder, key, key == "arguments")
 
@@ -242,7 +252,7 @@ def _unread(request_data):
             blocks(item.get("content"))
             calls = item.get("tool_calls")
             for call in calls if isinstance(calls, list) else []:  # LiteLLM reads function calls only
-                if isinstance(call, dict) and call.get("type") not in (None, "function"):
+                if isinstance(call, dict) and (isinstance(call.get("custom"), dict) or call.get("type") not in (None, "function")):
                     every(call["custom"] if isinstance(call.get("custom"), dict) else call, _ITEM_KEYS)
     return found
 
@@ -261,6 +271,8 @@ def _has_message_text(request_data):
         return isinstance(content, list) and any(_get(p, "type") in ("text", "input_text", "output_text") and _get(p, "text")
                                                  for p in content)
 
+    if (request_data.get("messages") is None) == (request_data.get("input") is None):
+        return False
     if isinstance(request_data.get("input"), str):
         return bool(request_data["input"])
     items = [i for name in ("messages", "input") if isinstance(request_data.get(name), list)
@@ -830,7 +842,7 @@ class OpamiProtect(CustomGuardrail):
     def __init__(self, api_key=None, api_base=None, **kwargs):
         # A guardrail whose __init__ raises an Exception is skipped by LiteLLM, which then serves every request
         # without it. So a setup that is wrong never ends like that inside the proxy.
-        self.broken, self.mcp_seen = None, OrderedDict()
+        self.broken, self.mcp_seen, self.first_pass = None, OrderedDict(), OrderedDict()
         given = dict(kwargs)
         reason, self._reading = None, "a setting"
         try:
@@ -1577,7 +1589,23 @@ class OpamiProtect(CustomGuardrail):
             if why:
                 raise self._refuse(why)
 
+    def _put_back(self, request_data):
+        """Undoes what the scan-time pass replaced in this request, so that one pass with one label table masks all of it,
+        and forgets the originals. Returns what each replaced text goes back to."""
+        done = self.first_pass.pop(id(request_data), None)
+        if not done:
+            return {}
+        _, before, timer = done
+        timer.cancel()
+        was = {holder[key]: value for holder, key, value in before}
+        for holder, key, value in before:
+            holder[key] = value
+        return was
+
     async def _apply(self, inputs, request_data, input_type, logging_obj, mcp):
+        was = self._put_back(request_data)  # also on the answer: nothing is kept longer than that
+        if was and input_type == "request" and inputs.get("texts"):  # LiteLLM may have read some of them after the scan
+            inputs["texts"] = [was.get(t, t) if isinstance(t, str) else t for t in inputs["texts"]]
         if mcp:
             return await self._apply_mcp(inputs, request_data, input_type, logging_obj)
         # first of all, also for a request with no text at all
@@ -1631,7 +1659,7 @@ class OpamiProtect(CustomGuardrail):
                 token = _deadline.set(time.monotonic() + self.deadline)
                 try:
                     async def mask_one(s):
-                        return (await self._mask([s], memory, shown, keep=not self.monitor))[0] if len(s) > 2 else s
+                        return (await self._mask([s], memory, shown, keep=not self.monitor))[0] if len(s) > 2 or not s.isascii() else s
 
                     masked = await self._mask(texts, memory, shown, keep=not self.monitor) if texts else texts
                     # what LiteLLM hands to no guardrail; not part of `hist`, so a history is still found
@@ -1759,7 +1787,7 @@ class OpamiProtect(CustomGuardrail):
         async def mask_all(memory, keep):
             issued_all, out = set(), []
             for t in texts:
-                if not (isinstance(t, str) and len(t) > 2):
+                if not (isinstance(t, str) and (len(t) > 2 or not t.isascii())):
                     out.append(t)
                     continue
                 issued = set()
@@ -1808,8 +1836,16 @@ class OpamiProtect(CustomGuardrail):
             await self._record(data, None, False, True, tally)
             raise
         # LiteLLM does not call apply_guardrail for a request whose only text is a document or an earlier tool call
+        self._put_back(data)
         if not _has_message_text(data) and _unread(data):
+            before = [(holder, key, holder[key]) for holder, key, _ in _unread(data)]
             await self.apply_guardrail({"texts": []}, data, "request")
+            if not self.monitor:
+                # kept in memory only, until LiteLLM's own call for this request, its answer, or SEEN_TTL seconds
+                timer = asyncio.get_running_loop().call_later(SEEN_TTL, self.first_pass.pop, id(data), None)
+                self.first_pass[id(data)] = (data, before, timer)
+                while len(self.first_pass) > MAX_CALLS:
+                    self.first_pass.popitem(last=False)[1][2].cancel()
 
     async def async_pre_call_deployment_hook(self, kwargs, call_type):
         """LiteLLM calls this with the settings of the chosen model merged into the request: a vector store or a

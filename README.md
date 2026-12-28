@@ -57,6 +57,7 @@ Tested on LiteLLM 1.115.1: such a key gets `403` on `/utils/token_counter`, `:co
 - on `/v1/messages`, the query of a `server_tool_use` block
 - on `/v1/messages`, what the provider's own tools send and return (code execution, web search and fetch, `compaction`)
 - citations and annotation titles, and tool definitions in the `input` of `/v1/responses`
+- field names in tool items (their values are masked), and the name of an attached file
 
 This list names what we know of. It is not complete: a field or item type that is not text of a message or a result of your own tools may go to the model as typed.
 
@@ -260,7 +261,7 @@ guardrails:
 - **Checked** through the proxy's REST route for tool calls (`/mcp-rest/tools/call`), with `litellm_session_id` in the body, on the four LiteLLM versions below. The `/mcp` transport runs the same LiteLLM hooks; we did not run the session id through it.
 - **LiteLLM versions:** all four tested versions run `pre_mcp_call` and `post_mcp_call` guardrails. On a LiteLLM that does not, the plugin logs a warning at start and MCP traffic is not covered.
 - **Text resources in a result:** LiteLLM gives a guardrail only the plain text blocks, so the text of an embedded resource is masked through the hook LiteLLM calls with the whole result, as any result text is. If that fails (the API is down, say) the block is replaced by a short text: it never goes on unmasked. Links to resources (the tool names a URI only) carry no text to mask.
-- **Images, audio, files and binary resources in a result:** LiteLLM gives a guardrail only the text of a result. With `OPAMI_ATTACHMENTS=block` the plugin replaces such a block with a short text (through the hook LiteLLM calls with the result's content); with `allow` it goes on. The descriptions and schemas of MCP tools are passed as they are. Strings of 1 or 2 characters in a result are not masked. A result whose structured content has a key or a number that a masking rule matches is refused by LiteLLM. `during_mcp_call` is not used.
+- **Images, audio, files and binary resources in a result:** LiteLLM gives a guardrail only the text of a result. With `OPAMI_ATTACHMENTS=block` the plugin replaces such a block with a short text (through the hook LiteLLM calls with the result's content); with `allow` it goes on. The descriptions and schemas of MCP tools are passed as they are. Strings of 1 or 2 plain Latin letters or digits in a result are not masked. A result whose structured content has a key or a number that a masking rule matches is refused by LiteLLM. `during_mcp_call` is not used.
 
 ## Conversations
 
@@ -336,7 +337,7 @@ Claude Code talks to the gateway over the Anthropic Messages API (`/v1/messages`
 - **Files and images are not masked.** The plugin works on text. An attached PDF, a picture or a screenshot reaches the model as it is. If that is not acceptable, set `OPAMI_ATTACHMENTS=block`: requests that carry a file or an image are then refused, an image alone included. Text in a message is masked, and so is a text document or a search result on `/v1/messages`. See "What the plugin does not check".
 - Numbers inside tool-call arguments are not masked. Text values are, except in chat's old `function_call` field.
 - The Opami Protect API runs 4 detections per account at a time. The plugin waits its turn beyond that (`OPAMI_CONCURRENCY`, default 4), so many conversations starting at the same moment queue up.
-- Strings of 1 or 2 characters inside tool-call arguments are not sent to the API, so they are not masked. Longer strings and the keys of the arguments are masked. Arguments that are not valid JSON are masked as one text.
+- Strings of 1 or 2 plain Latin letters or digits inside tool-call arguments are not sent to the API, so they are not masked. Longer strings and the keys of the arguments are masked. Arguments that are not valid JSON are masked as one text.
 - LiteLLM's setting `skip_system_message_in_guardrail`, when you switch it on, keeps the system prompt away from every guardrail: it then reaches the model unmasked.
 - A first name that matches one full name inside a conversation takes that name's label, also for a different person with the same first name.
 - When a conversation without a session id is edited and resent, the part that matches an earlier call continues that call's labels and the rest starts a copy: the two branches never share labels added after the split. The copy is cut back to what the plugin knew at that call, which is exact when the label table only grows.

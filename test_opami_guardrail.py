@@ -2531,6 +2531,108 @@ def test_a_callers_own_fallbacks_may_name_models_only():
     assert refusal({"fallbacks": ["b", {"model": "c"}], "content_policy_fallbacks": []}) == ""
 
 
+def test_only_a_whole_base64_data_address_is_left_alone():
+    texts = ["data: Henrik Solberg", "data:\n  owner: Henrik Solberg", "data:text/plain,Henrik Solberg", "data:text/plain;base64,aGk= Henrik Solberg."]
+    items = [{"type": "shell_call_output", "output": [{"stdout": t}]} for t in texts]
+    items.append({"type": "shell_call_output", "output": [{"stdout": "data:image/png;base64,aGVsbG8="}]})
+    out = sent_on(plugin(), {"input": items})["input"]
+    assert "Henrik" not in json.dumps(out) and out[-1]["output"][0]["stdout"] == "data:image/png;base64,aGVsbG8="
+
+
+def test_protocol_keys_inside_free_objects_are_masked():
+    n = "Henrik Solberg"
+    inside = {"id": n, "type": n, "detail": n, "file_id": n, "signature": n, "tools": [n]}
+    items = [{"type": "tool_search_call", "call_id": "1", "arguments": dict(inside)},
+             {"type": "file_search_call", "results": [{"attributes": dict(inside)}]},
+             {"type": "function_call_output", "call_id": "2", "output": [{"type": "input_file", "file_id": "file-abc12345xyz"}]}]
+    out = sent_on(plugin(), {"input": items})["input"]
+    assert n not in json.dumps(out), out
+    assert out[2]["output"][0] == {"type": "input_file", "file_id": "file-abc12345xyz"}
+
+
+def test_a_request_with_both_or_neither_of_messages_and_input_is_masked_by_the_scan():
+    call = {"type": "function_call", "call_id": "1", "name": "f", "arguments": '{"to": "Henrik Solberg"}'}
+    g = plugin()
+    req = {"metadata": {"user_api_key_hash": "k1"}, "messages": [{"role": "user", "content": "hi"}], "input": [call]}
+    asyncio.run(g.async_scan_request_attachments(req))
+    assert "Henrik" not in json.dumps(req)
+
+
+def test_short_names_that_are_not_ascii_are_masked():
+    import opami_guardrail as m
+    m_names = {"李明": "person.name.full"}
+    NAMES.update(m_names)
+    try:
+        doc = {"type": "document", "title": "李明", "source": {"type": "text", "data": "李明"}}
+        items = [{"type": "function_call", "call_id": "1", "name": "f", "arguments": '{"to": "李明", "cc": "ab"}'}]
+        g = plugin()
+        out = sent_on(g, {"input": items})["input"]
+        assert "李明" not in json.dumps(out, ensure_ascii=False) and '"ab"' in out[0]["arguments"]
+        out = sent_on(plugin(), {"messages": [{"role": "user", "content": [doc]}]}, ())["messages"]
+        assert "李明" not in json.dumps(out, ensure_ascii=False), out
+        g = plugin()
+        out = asyncio.run(g.apply_guardrail({"texts": ["李明"]}, {"metadata": {"user_api_key_hash": "k1"}, "mcp_tool_name": "f", "call_type": "call_mcp_tool"},
+                                            "response", NS(call_type="call_mcp_tool", model_call_details={})))
+        assert out["texts"] != ["李明"], out
+    finally:
+        del NAMES["李明"]
+
+
+def two_passes(g, request, texts):
+    """The scan and then LiteLLM's own call, on one request object, as the proxy does them."""
+    req = {"metadata": {"user_api_key_hash": "k1"}, **request}
+
+    async def go():
+        await g.async_scan_request_attachments(req)
+        sent = await g.apply_guardrail({"texts": texts(req)}, req, "request")
+        return sent["texts"]
+    return req, asyncio.run(go())
+
+
+def test_a_request_scanned_and_then_masked_has_one_label_table():
+    doc = {"type": "document", "source": {"type": "text", "data": "Marta Kowalczyk"}}
+    g = plugin()
+    req, sent = two_passes(g, {"messages": [{"role": "user", "content": [doc]}]}, lambda r: ["Henrik Solberg"])
+    marta = req["messages"][0]["content"][0]["source"]["data"]
+    assert sorted([sent[0], marta]) == ["[PERSON_1]", "[PERSON_2]"] and not g.first_pass, (sent, marta)
+    back = asyncio.run(g.apply_guardrail({"texts": [marta]}, req, "response"))["texts"]
+    assert back == ["Marta Kowalczyk"], back
+    # a text LiteLLM reads after the scan is one the scan replaced already
+    out = {"type": "custom_tool_call_output", "call_id": "1", "output": "Marta Kowalczyk"}
+    g = plugin()
+    req, sent = two_passes(g, {"input": [out]}, lambda r: ["Henrik Solberg", r["input"][0]["output"]])
+    assert sorted(sent) == ["[PERSON_1]", "[PERSON_2]"] and req["input"][0]["output"] == sent[1], (sent, req)
+    back = asyncio.run(g.apply_guardrail({"texts": [sent[1]]}, req, "response"))["texts"]
+    assert back == ["Marta Kowalczyk"], back
+
+
+def test_the_originals_of_a_scan_are_forgotten():
+    import opami_guardrail as m
+    call = {"type": "function_call", "call_id": "1", "name": "f", "arguments": '{"to": "Henrik Solberg"}'}
+    ttl, m.SEEN_TTL = m.SEEN_TTL, 0.01
+    try:
+        async def go():
+            g = plugin()
+            req = {"metadata": {"user_api_key_hash": "k1"}, "input": [dict(call)]}
+            await g.async_scan_request_attachments(req)
+            assert len(g.first_pass) == 1
+            await asyncio.sleep(0.05)  # refused, cancelled or failed: nothing else comes
+            assert not g.first_pass
+            m.SEEN_TTL = 60
+            await g.async_scan_request_attachments(req)
+            await g.apply_guardrail({"texts": []}, req, "response")  # the answer
+            assert not g.first_pass
+        asyncio.run(go())
+    finally:
+        m.SEEN_TTL = ttl
+
+
+def test_a_custom_tool_call_without_a_type_is_masked():
+    call = {"id": "1", "custom": {"name": "g", "input": "mail Henrik Solberg"}}
+    out = sent_on(plugin(), {"messages": [{"role": "assistant", "tool_calls": [call]}]})["messages"]
+    assert "Henrik" not in json.dumps(out)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
