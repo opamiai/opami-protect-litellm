@@ -71,6 +71,7 @@ Set these as environment variables on the gateway.
 | `OPAMI_CONNECT_TIMEOUT` | `3` | Seconds to open a connection to the API. |
 | `OPAMI_BREAKER` | `on` | `on` stops calling the API for 30 seconds after 5 requests in a row could not reach it, then lets one request through to test it. `off` always tries. |
 | `OPAMI_ALLOW_MAX_SECONDS` | `300` | With `OPAMI_ON_ERROR=allow`: after the breaker has been open this long, requests are refused again until the API answers. |
+| `OPAMI_HIDE_SYSTEM_VALUES` | `off` | `on` keeps the label for a value that stands only in the system or developer prompt, instead of putting the value into the answer. See Limits. |
 | `OPAMI_MCP_RESTORE` | `all` | Which MCP tools may receive real values in their arguments: `all`, `none`, or a comma list of `server/tool`, `server/*` and `*/tool`. See "MCP tool calls". |
 | `OPAMI_ON_ERROR` | `block` | What protect mode does when Opami cannot be reached. `block` refuses the request. `allow` sends it to the model **unmasked**. See "If Opami is unreachable". |
 | `OPAMI_MODE` | `protect` | `protect` masks and restores. `monitor` detects and counts, and sends the original text on. See "See what leaves first". |
@@ -252,7 +253,7 @@ Claude Code talks to the gateway over the Anthropic Messages API (`/v1/messages`
 - Pronouns and descriptions ("she", "the customs lead") are not linked to a name. Nicknames with no word in common with the name are not linked either.
 - A typo makes a different spelling, so a different label.
 - A person mentioned by a first name that matches exactly one known name takes that name's label, even if it is somebody else. Their full name, when it appears, gets its own label.
-- A label is restored to the first spelling seen for it.
+- The answer uses your caller's own spelling. When a user, assistant or tool text of the caller holds a name, the label comes back as the caller wrote it, the first one they typed (ask about "Ana" and you read "Ana", also when the system prompt says "Ana Silva"). A value that stands only in the system or developer prompt comes back with the first spelling seen. If your users must never see such a value, set `OPAMI_HIDE_SYSTEM_VALUES=on`: its label then stays, in answers and in tool call arguments. So does any label the plugin finds in no text the caller sent. MCP tool calls through the gateway are not changed by this.
 - A text over 18,000 characters is processed in pieces. Names are linked across the pieces by their spelling.
 - **Files and images are not masked.** The plugin works on text. An attached PDF, a picture or a screenshot reaches the model as it is. If that is not acceptable, set `OPAMI_ATTACHMENTS=block`: requests that carry a file or an image are then refused, an image alone included. Text pasted into a message is always masked.
 - Numbers inside tool-call arguments are not masked. Text values are.

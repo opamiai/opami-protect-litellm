@@ -29,9 +29,10 @@ a dead API for a while, default on), OPAMI_ON_ERROR (block, the default, or allo
 API cannot be reached; allow sends the request to the model unmasked), OPAMI_ALLOW_MAX_SECONDS (300),
 OPAMI_MODE (protect, the default, or monitor: detect and count, send the original text on),
 OPAMI_MONITOR_ON_ERROR (allow, the default, or block: what monitor mode does when Opami Protect fails),
-OPAMI_ATTACHMENTS (allow or block: what to do with files and images, which cannot be masked).
+OPAMI_ATTACHMENTS (allow or block: what to do with files and images, which cannot be masked),
+OPAMI_HIDE_SYSTEM_VALUES (on or off, default off: a value that stands only in the system or developer prompt stays a label).
 """
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 import argparse
 import asyncio
@@ -76,6 +77,40 @@ def restore(text, values):
         return text
     values = {k.upper(): v for k, v in values.items()}
     return LABEL_RX.sub(lambda m: values.get(m.group(0).upper(), m.group(0)), text)
+
+
+def caller_texts(request_data):
+    """The texts of a request the caller can see, in order: user, assistant and tool texts, as sent. Not the system or
+    developer prompt (also not `system` of Anthropic or `instructions` of Responses, which are never read here)."""
+    def strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, (list, dict)):
+            for v in value.values() if isinstance(value, dict) else value:
+                yield from strings(v)
+
+    for field in ("messages", "input", "prompt"):
+        items = request_data.get(field)
+        for m in items if isinstance(items, list) else [items]:
+            if isinstance(m, str):
+                yield m
+            elif isinstance(m, dict) and m.get("role") not in ("system", "developer"):
+                for name in ("content", "output", "arguments", "text", "tool_calls", "function_call"):
+                    yield from strings(m.get(name))
+
+
+def note_spellings(table, texts, typed):
+    """Adds to `typed` (label -> spelling) the first spelling of each label that stands in `texts`, as whole words."""
+    labels = {}
+    for e in (table or {}).get("entries") or []:
+        labels.setdefault(e["text"], e["placeholder"])
+    if not labels:
+        return
+    # longest first, so that "Ana" is not found inside "Ana Silva"
+    rx = re.compile(r"(?<!\w)(?:%s)(?!\w)" % "|".join(map(re.escape, sorted(labels, key=len, reverse=True))))
+    for text in texts:
+        for found in rx.findall(text):
+            typed.setdefault(labels[found], found)
 
 
 def holdback(text):
@@ -549,6 +584,11 @@ class OpamiProtect(CustomGuardrail):
             raise ValueError("Opami Protect: OPAMI_ON_ERROR must be block or allow")
         if self.on_error == "allow" and breaker == "off":  # the breaker is what bounds how long allow may run
             raise ValueError("Opami Protect: OPAMI_ON_ERROR=allow needs OPAMI_BREAKER=on: the breaker times the outage that OPAMI_ALLOW_MAX_SECONDS limits")
+        # "on": a value that stands only in the system or developer prompt is not put back, its label stays
+        hide = str(kwargs.pop("hide_system_values", None) or env("OPAMI_HIDE_SYSTEM_VALUES") or "off").lower()
+        if hide not in ("on", "off", "true", "false"):  # YAML reads a bare on and off as true and false
+            raise ValueError("Opami Protect: OPAMI_HIDE_SYSTEM_VALUES must be on or off")
+        self.hide_system_values = hide in ("on", "true")
         redis_url = kwargs.pop("redis_url", None) or env("OPAMI_REDIS_URL")
         self.secret = self.api_key.encode()
         self.store = (RedisStore(redis_url, ttl, self.secret, lock_timeout=self.deadline + 30) if redis_url
@@ -754,6 +794,8 @@ class OpamiProtect(CustomGuardrail):
             memory["table"]["entries"] = entries[:pointer["e"]]
         if "m" in pointer:
             memory["msgs"] = dict(list(memory["msgs"].items())[:pointer["m"]])
+        if "y" in pointer:
+            memory["typed"] = dict(list(memory["typed"].items())[:pointer["y"]])
         memory["tip"] = []
         return self._key("c", ident.owner, ident.who, os.urandom(8).hex()), memory
 
@@ -763,7 +805,7 @@ class OpamiProtect(CustomGuardrail):
         memory["o"], memory["tip"] = self._tag(ident), [*same, key]
         await self.store.save(conv, memory)
         await self.store.save(key, {"ptr": conv, "e": len((memory.get("table") or {}).get("entries") or []),
-                                    "m": len(memory["msgs"]), "o": self._tag(ident)})
+                                    "m": len(memory["msgs"]), "y": len(memory.get("typed") or {}), "o": self._tag(ident)})
 
     async def _link_response(self, ident, response_id, state):
         """The next request of a Responses API conversation names this answer in previous_response_id:
@@ -774,6 +816,13 @@ class OpamiProtect(CustomGuardrail):
             memory = self._mine(await self.store.load(state["conv"]), ident)
             if memory:
                 await self._link(ident, self._response_key(ident, response_id), state["conv"], memory, same=[state["entry"]])
+
+    def _restore_values(self, memory, shown):
+        """label -> what the caller gets back for it, only for the labels in `shown`: the caller's own spelling, else
+        (unless hide_system_values) the first spelling seen."""
+        values = {} if self.hide_system_values else values_of(memory["table"])
+        values.update(memory.get("typed") or {})
+        return {k: v for k, v in values.items() if k in set(shown)}
 
     async def _remember(self, state, ident, pairs):
         """The application will send these answers back as history: remember their masked versions, also
@@ -1224,6 +1273,7 @@ class OpamiProtect(CustomGuardrail):
                     _deadline.reset(token)
                 if not self.monitor:  # the labels this conversation has shown to the model: all an MCP call may restore
                     memory["shown"] = sorted(set(memory.get("shown") or []) | shown)
+                    note_spellings(memory["table"], caller_texts(request_data), memory.setdefault("typed", {}))
                 if named:
                     memory["o"] = self._tag(ident)
                     await self.store.save(conv, memory)
@@ -1245,7 +1295,7 @@ class OpamiProtect(CustomGuardrail):
             return inputs
         # only labels this very call showed to the model are put back: a label from elsewhere, or
         # one the user typed, stays as it is
-        values = {k: v for k, v in values_of(memory["table"]).items() if k in set(state["shown"])}
+        values = self._restore_values(memory, state["shown"])
         escaped = _escaped(values)
 
         async def restore_one(s):
@@ -1540,7 +1590,7 @@ class OpamiProtect(CustomGuardrail):
                 await self._remember(state, ident, [(t, None) for t in said.values()])
             return
         memory = self._mine(await self.store.load(state["conv"]), ident) if state else None
-        values = {k: v for k, v in values_of(memory["table"]).items() if k in set(state["shown"])} if memory else {}
+        values = self._restore_values(memory, state["shown"]) if memory else {}
         streams, sse, linked, finished = {}, _SSE(values), False, False
         try:
             try:

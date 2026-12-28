@@ -1920,6 +1920,124 @@ def test_request_objects_noted_for_an_mcp_event_are_dropped_when_they_get_old_an
     assert task.done()
 
 
+# ---- the caller gets their own spelling back
+
+def ana_plugin(**opts):
+    """A stub API that gives "Ana" the label of "Ana Silva", as the real API does with a short form."""
+    g = OpamiProtect(api_key="opk_test", **opts)
+
+    async def detect(text, table):
+        entries = list((table or {}).get("entries") or [])
+        rx = re.compile(r"\b(?:Ana Silva|Ana)\b")
+        for name in rx.findall(text):
+            if not any(e["text"] == name for e in entries):
+                entries.append({"placeholder": "[PERSON_1]", "text": name, "type": "person.name.full"})
+        return {"placeholder_text": rx.sub("[PERSON_1]", text), "labels": {"language": "en", "entries": entries}}
+
+    g._detect = detect
+    return g
+
+
+SYSTEM = {"role": "system", "content": "Patient on file: Ana Silva."}
+
+
+def ask(g, messages, texts=None, stream=False, answer="[PERSON_1] is a patient.", **extra):
+    """One call of a caller whose request has `messages`; returns the answer the caller gets."""
+    req = {"messages": messages, "metadata": {"user_api_key_hash": "k1"}, "litellm_call_id": os.urandom(4).hex(), **extra}
+    if texts is None:
+        texts = [m["content"] for m in messages]
+
+    async def go():
+        await g.apply_guardrail({"texts": texts}, req, "request")
+        if not stream:
+            return (await g.apply_guardrail({"texts": [answer]}, req, "response"))["texts"][0]
+        got = await run_stream(g, [chunk(content=answer[i:i + 3]) for i in range(0, len(answer), 3)] + [chunk(finish="stop")], {**req, "stream": True})
+        return "".join(c.choices[0].delta.content or "" for c in got)
+    return asyncio.run(go())
+
+
+def user(text):
+    return {"role": "user", "content": text}
+
+
+def test_the_caller_gets_their_own_spelling_back_streamed_or_not():
+    for strict in ("off", "on"):
+        for stream in (False, True):
+            g = ana_plugin(hide_system_values=strict)
+            assert ask(g, [SYSTEM, user("Who is Ana?")], stream=stream) == "Ana is a patient."
+
+
+def test_the_callers_spelling_on_the_anthropic_and_responses_shapes():
+    system, msgs = SYSTEM["content"], [{"role": "user", "content": [{"type": "text", "text": "Who is Ana?"}]}]
+    assert ask(ana_plugin(), msgs, texts=[system, "Who is Ana?"], system=system) == "Ana is a patient."
+    g = ana_plugin()
+    req = {"system": system, "messages": msgs, "metadata": {"user_api_key_hash": "k1"}, "stream": True}
+
+    async def go():
+        await g.apply_guardrail({"texts": [system, "Who is Ana?"]}, req, "request")
+        return await run_stream(g, anthropic_stream("[PERSON_1] is a patient.", '{"to": "[PERSON_1]"}', "x"), req)
+    events = sse_events(asyncio.run(go()))
+    deltas = [e["delta"] for e in events if e["type"] == "content_block_delta"]
+    assert "".join(d.get("text", "") for d in deltas) == "Ana is a patient."
+    assert json.loads("".join(d.get("partial_json", "") for d in deltas)) == {"to": "Ana"}
+    for extra in ({"instructions": system, "input": "Who is Ana?"},
+                  {"input": [{"role": "developer", "content": system}, {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Who is Ana?"}]}]}):
+        assert ask(ana_plugin(), None, texts=[system, "Who is Ana?"], **extra) == "Ana is a patient."
+
+
+def test_a_name_that_stands_only_in_the_system_prompt_comes_back_unless_the_gateway_hides_it():
+    for role in ("system", "developer"):
+        msgs = [{"role": role, "content": SYSTEM["content"]}, user("Who is on file?")]
+        assert ask(ana_plugin(), msgs) == "Ana Silva is a patient."
+        for stream in (False, True):
+            assert ask(ana_plugin(hide_system_values="on"), msgs, stream=stream) == "[PERSON_1] is a patient."
+    assert ana_plugin(hide_system_values=True).hide_system_values and not ana_plugin(hide_system_values=False).hide_system_values
+    assert not ana_plugin().hide_system_values
+    try:
+        ana_plugin(hide_system_values="maybe")
+    except ValueError as e:
+        assert "OPAMI_HIDE_SYSTEM_VALUES" in str(e)
+    else:
+        raise AssertionError("accepted")
+
+
+def test_a_later_turn_keeps_the_callers_spelling():
+    for session in (None, "s"):
+        g, extra = ana_plugin(), {"litellm_session_id": session} if session else {}
+        first = [SYSTEM, user("Who is Ana?")]
+        back = ask(g, first, **extra)
+        assert ask(g, first + [{"role": "assistant", "content": back}, user("Since when?")], **extra) == "Ana is a patient."
+    # the short form arrives in the second turn, after the system spelling is already first in the table
+    g = ana_plugin(hide_system_values="on")
+    first = [SYSTEM, user("Hello.")]
+    ask(g, first, answer="Hi.")
+    assert ask(g, first + [{"role": "assistant", "content": "Hi."}, user("Who is Ana?")]) == "Ana is a patient."
+
+
+def test_of_two_spellings_the_caller_typed_the_first_one_comes_back():
+    for first, then in (("Ana Silva", "Ana"), ("Ana", "Ana Silva")):
+        g = ana_plugin()
+        m = [SYSTEM, user(f"Who is {first}?")]
+        assert ask(g, m, litellm_session_id="s") == f"{first} is a patient."
+        # also when the later call no longer carries the first message
+        assert ask(g, [user(f"And {then}?")], litellm_session_id="s") == f"{first} is a patient."
+    assert ask(ana_plugin(), [SYSTEM, user("Is Ana the same as Ana Silva?")]) == "Ana is a patient."
+
+
+def test_a_tool_result_the_caller_sends_is_a_text_the_caller_sees():
+    msgs = [SYSTEM, user("Look it up."), {"role": "tool", "content": "Found: Ana Silva."}]
+    assert ask(ana_plugin(hide_system_values="on"), msgs) == "Ana Silva is a patient."
+
+
+def test_a_fork_never_takes_the_spelling_typed_on_the_other_branch():
+    g = ana_plugin()
+    start = [SYSTEM, user("Hello.")]
+    ask(g, start, answer="Hi.")
+    rest = start + [{"role": "assistant", "content": "Hi."}]
+    assert ask(g, rest + [user("Who is Ana?")]) == "Ana is a patient."
+    assert ask(g, rest + [user("Who is on file?")]) == "Ana Silva is a patient."
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
