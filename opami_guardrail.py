@@ -180,14 +180,33 @@ def _has_attachment(request_data):
                for m in (request_data.get(key) if isinstance(request_data.get(key), list) else []) if isinstance(m, dict))
 
 
+# Responses input items left as they are: messages (LiteLLM reads their text), signed or encrypted reasoning,
+# references and tool definitions. Every other item is a tool call, a tool output or a type we do not know.
+_LEFT_ITEMS = ("message", "reasoning", "compaction", "item_reference", "additional_tools", "configuration_update", "mcp_list_tools")
+# Never masked, at the top of such an item: what the protocol matches on
+_ITEM_KEYS = ("call_id", "name", "status", "role", "server_label", "approval_request_id", "container_id")
+# Never masked, at any depth: kinds, ids, signed or binary content and tool definitions
+_OPAQUE_KEYS = ("type", "id", "encrypted_content", "signature", "tools", "image_url", "file_id", "file_data", "file_url", "detail")
+
+
 def _unread(request_data):
-    """Text the model gets that LiteLLM hands to no guardrail, as (holder, key, is_arguments): text documents and
-    search results, and what earlier tool calls in a Responses history carry."""
+    """Text the model gets that LiteLLM may hand to no guardrail, as (holder, key, is_arguments): text documents and
+    search results, and every string of a tool call or tool output in a history."""
     found = []
 
     def add(holder, key, arguments=False):
-        if isinstance(holder.get(key), str) and holder[key]:
+        value = holder.get(key) if isinstance(holder, dict) else holder[key]
+        if isinstance(value, str) and len(value) > 2 and not value.startswith("data:"):
             found.append((holder, key, arguments))
+
+    def every(holder, keep=()):
+        for key, value in holder.items() if isinstance(holder, dict) else enumerate(holder):
+            if key in keep or key in _OPAQUE_KEYS:
+                continue
+            if isinstance(value, (dict, list)):
+                every(value)
+            else:
+                add(holder, key, key == "arguments")
 
     def blocks(content, depth=0, inside=False):
         for block in content if isinstance(content, list) and depth < 12 else []:
@@ -216,24 +235,38 @@ def _unread(request_data):
             if not isinstance(item, dict):
                 continue
             kind = item.get("type")
+            if name == "input" and kind not in _LEFT_ITEMS and not (kind is None and "role" in item):
+                # an image a tool made is its `result`
+                every(item, _ITEM_KEYS + (("result",) if kind == "image_generation_call" else ()))
+                continue
             blocks(item.get("content"))
-            if kind == "custom_tool_call":
-                add(item, "input")
-            elif kind in ("function_call", "mcp_call"):
-                add(item, "arguments", True)
-            if kind in ("mcp_call", "local_shell_call_output"):
-                add(item, "output")
-                add(item, "error")
+            calls = item.get("tool_calls")
+            for call in calls if isinstance(calls, list) else []:  # LiteLLM reads function calls only
+                if isinstance(call, dict) and call.get("type") not in (None, "function"):
+                    every(call["custom"] if isinstance(call.get("custom"), dict) else call, _ITEM_KEYS)
     return found
 
 
-def _carries_text(value, depth=0):
-    """Whether a fallback brings its own `messages` or `input`, however it is nested."""
-    if depth > 8:
-        return True
-    if isinstance(value, dict):
-        return "messages" in value or "input" in value or any(_carries_text(v, depth + 1) for v in value.values())
-    return isinstance(value, list) and any(_carries_text(v, depth + 1) for v in value)
+def _names_only(fallbacks):
+    """Whether a request's own fallbacks name models and nothing else."""
+    return fallbacks is None or isinstance(fallbacks, list) and all(
+        isinstance(f, str) or isinstance(f, dict) and list(f) == ["model"] and isinstance(f["model"], str) for f in fallbacks)
+
+
+def _has_message_text(request_data):
+    """Whether LiteLLM surely finds text in this request, and so calls apply_guardrail. When not sure: no."""
+    def text(content):
+        if isinstance(content, str):
+            return bool(content)
+        return isinstance(content, list) and any(_get(p, "type") in ("text", "input_text", "output_text") and _get(p, "text")
+                                                 for p in content)
+
+    if isinstance(request_data.get("input"), str):
+        return bool(request_data["input"])
+    items = [i for name in ("messages", "input") if isinstance(request_data.get(name), list)
+             for i in request_data[name] if isinstance(i, dict)]
+    return any(i.get("role") in ("user", "assistant") and text(i.get("content"))
+               or i.get("type") == "function_call_output" and text(i.get("output")) for i in items)
 
 
 def _get(obj, name, default=None):
@@ -752,9 +785,9 @@ def _run_by_the_proxy(request_data, tools):
 
 async def _unchecked_tools(request_data, mcp_results_checked):
     """Why this request would give the model text no guardrail saw, or None."""
-    if any(_carries_text(part.get(name)) for part in _request_parts(request_data)
+    if not all(_names_only(part.get(name)) for part in _request_parts(request_data)
            for name in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")):
-        return "the request has its own fallbacks with messages or input, which would go to that model unmasked"
+        return "the request has its own fallbacks with more than model names, and their text would go to that model unmasked"
     tools = _offered_tools(request_data)
     if any(part.get("vector_store_ids") for part in _request_parts(request_data) + tools if isinstance(part, dict)) or any(
             _get(t, "type") == "file_search" for t in tools):
@@ -1566,7 +1599,8 @@ class OpamiProtect(CustomGuardrail):
             named = self._session(request_data) if ident.known else None
             prev = request_data.get("previous_response_id")
             prev = prev if isinstance(prev, str) and prev and ident.known and not named else None
-            hist = [t if isinstance(t, str) else repr(t) for t in texts]
+            # without any text of a message, the tool calls and documents tell one conversation from another
+            hist = [t if isinstance(t, str) else repr(t) for t in texts] or [holder[key] for holder, key, _ in unread]
             if named:
                 entry, places = self._key("s", ident.owner, ident.who, named), []
             elif prev:  # the request holds only the new turn: the memory is found by the response it continues
@@ -1773,6 +1807,9 @@ class OpamiProtect(CustomGuardrail):
             tally["refused"] = 1
             await self._record(data, None, False, True, tally)
             raise
+        # LiteLLM does not call apply_guardrail for a request whose only text is a document or an earlier tool call
+        if not _has_message_text(data) and _unread(data):
+            await self.apply_guardrail({"texts": []}, data, "request")
 
     async def async_pre_call_deployment_hook(self, kwargs, call_type):
         """LiteLLM calls this with the settings of the chosen model merged into the request: a vector store or a

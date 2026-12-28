@@ -32,7 +32,7 @@ The plugin works only where LiteLLM runs guardrails: chat completions, messages,
 - the `code_interpreter` tool, when `code_interpreter_interception` is on
 - a LiteLLM skill (`container.skills` with a `litellm_skill_` id, or the `litellm_code_execution` tool). We could not test skills, because they need a code sandbox, so the plugin refuses them
 
-- your own `fallbacks` (also `context_window_fallbacks` and `content_policy_fallbacks`) that carry `messages` or `input`
+- your own `fallbacks` (also `context_window_fallbacks` and `content_policy_fallbacks`) that hold anything but model names
 
 It looks for the tools in `tools`, in `extra_body`, and in `input` items of type `additional_tools` or `configuration_update`. MCP tools the proxy runs are allowed with `post_mcp_call` in `mode`, which masks their results. Such a tool receives labels (`[PERSON_1]`), not the real values. Real values reach only tools that your own application runs, or calls through the gateway (see "MCP tool calls").
 
@@ -47,7 +47,7 @@ Tested on LiteLLM 1.115.1: such a key gets `403` on `/utils/token_counter`, `:co
 
 ## What the plugin does not check
 
-LiteLLM gives the plugin the text of messages, not every field. These go to the model as typed, so put no personal data there:
+**This list names what we know of, and is not complete.** LiteLLM gives the plugin the text of messages, not every field. These go to the model as typed, so put no personal data there:
 
 - tool descriptions and schemas, and response format schemas
 - `user`, `stop`, `prediction`, a message's `name`, the search location, `suffix` on completions, `documents` on rerank
@@ -55,6 +55,12 @@ LiteLLM gives the plugin the text of messages, not every field. These go to the 
 - reasoning and thinking blocks, reasoning summaries, `reasoning_content`, `refusal`
 - on chat, the arguments in the old `function_call` field
 - on `/v1/messages`, the query of a `server_tool_use` block
+- on `/v1/messages`, what the provider's own tools send and return (code execution, web search and fetch, `compaction`)
+- citations and annotation titles, and tool definitions in the `input` of `/v1/responses`
+
+This list names what we know of. It is not complete: a field or item type that is not text of a message or a result of your own tools may go to the model as typed.
+
+On `/v1/responses`, the tool calls and tool outputs sent back as history are masked, of every type: all their text except types, ids, names, statuses and file or image contents.
 
 A LiteLLM administrator can switch the plugin off for a key or a team (`disable_global_guardrails`, `opted_out_global_guardrails`). LiteLLM then says nothing, and that traffic is not masked.
 

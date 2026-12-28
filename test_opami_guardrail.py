@@ -2484,7 +2484,51 @@ def test_a_callers_own_fallbacks_that_carry_messages_are_refused():
                     {"content_policy_fallbacks": [{"model": "b", "messages": text}]}, {"extra_body": {"fallbacks": [{"model": "b", "input": text}]}}):
         assert "fallbacks" in refusal(request), request
         assert refusal(request, monitor=True) == ""
-    assert refusal({"fallbacks": ["b", {"model": "c", "temperature": 0}]}) == ""
+    assert refusal({"fallbacks": ["b", {"model": "c"}]}) == ""
+
+
+def test_every_string_of_a_tool_item_of_any_type_is_masked_but_not_what_the_protocol_matches_on():
+    n = "Henrik Solberg"
+    items = [{"type": "invented_call", "id": n, "call_id": n, "name": n, "status": n, "deep": {"a": [n, {"b": n}]}, "encrypted_content": n},
+             {"type": "shell_call", "call_id": "1", "action": {"commands": ["mail " + n], "type": "exec"}},
+             {"type": "shell_call_output", "call_id": "1", "output": [{"stdout": n, "stderr": n, "outcome": {"type": "exit", "exit_code": 0}}]},
+             {"type": "apply_patch_call", "call_id": "2", "operation": {"type": "create_file", "path": n, "diff": "+" + n}},
+             {"type": "local_shell_call", "call_id": "3", "action": {"type": "exec", "command": ["echo", n], "env": {"WHO": n}}},
+             {"type": "computer_call_output", "call_id": "4", "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + n}},
+             {"type": "reasoning", "id": "r", "encrypted_content": n, "summary": []}]
+    out = sent_on(plugin(), {"input": [{"role": "user", "content": "Marta Kowalczyk wrote."}, *json.loads(json.dumps(items))]})["input"][1:]
+    assert out[0] == {**items[0], "deep": {"a": ["[PERSON_2]", {"b": "[PERSON_2]"}]}}, out[0]
+    assert out[1]["action"] == {"commands": ["mail [PERSON_2]"], "type": "exec"} and out[2]["output"][0]["stderr"] == "[PERSON_2]"
+    assert out[3]["operation"] == {"type": "create_file", "path": "[PERSON_2]", "diff": "+[PERSON_2]"}
+    assert out[4]["action"]["env"] == {"WHO": "[PERSON_2]"} and out[5:] == items[5:]
+
+
+def test_custom_tool_calls_on_chat_are_masked():
+    call = {"id": "1", "type": "custom", "custom": {"name": "Henrik Solberg", "input": "mail Henrik Solberg"}}
+    out = sent_on(plugin(), {"messages": [{"role": "assistant", "tool_calls": [call]}]})["messages"]
+    assert out[0]["tool_calls"][0]["custom"] == {"name": "Henrik Solberg", "input": "mail [PERSON_2]"}
+
+
+def test_a_request_whose_only_text_is_a_document_or_a_tool_call_is_masked_when_litellm_scans_it():
+    doc = [{"role": "user", "content": [{"type": "document", "source": {"type": "text", "data": "Henrik Solberg"}}]}]
+    call = [{"type": "function_call", "call_id": "1", "name": "f", "arguments": '{"to": "Henrik Solberg"}'}]
+    for request in ({"messages": doc}, {"input": call}):
+        g = plugin()
+        req = {"metadata": {"user_api_key_hash": "k1"}, **json.loads(json.dumps(request))}
+        asyncio.run(g.async_scan_request_attachments(req))
+        assert "Henrik" not in json.dumps(req) and "[PERSON_1]" in json.dumps(req), req
+    g = plugin()
+    req = {"input": [{"role": "user", "content": "hello"}, *call]}
+    asyncio.run(g.async_scan_request_attachments(req))
+    assert not g.calls  # apply_guardrail does it
+
+
+def test_a_callers_own_fallbacks_may_name_models_only():
+    for extra in ({"prompt": "x"}, {"system": "x"}, {"instructions": "x"}, {"extra_body": {"a": "x"}}, {"temperature": 0}):
+        assert "fallbacks" in refusal({"fallbacks": [{"model": "b", **extra}]}), extra
+    for value in ([{"a": ["b"]}], [["b"]], {"model": "b"}, "b"):
+        assert "fallbacks" in refusal({"context_window_fallbacks": value}), value
+    assert refusal({"fallbacks": ["b", {"model": "c"}], "content_policy_fallbacks": []}) == ""
 
 
 if __name__ == "__main__":

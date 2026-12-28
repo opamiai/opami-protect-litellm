@@ -6,7 +6,7 @@
 
 - **A wrong setup could leave the gateway running without masking.** This affects 0.2.2 and earlier when the API key is missing or a setting is not valid. LiteLLM now does not start. If you run an older version, upgrade, or send a test request and check that the model receives labels.
 - A `mode` without `pre_call` also masked nothing. It now stops the start. With `mode` set by tag, the `default` and every tag need `pre_call`.
-- Now masked: on `/v1/responses`, the arguments of earlier tool calls sent back as history (also custom, MCP and local shell calls); on `/v1/messages`, text documents and search results, also inside a tool result. Before, they reached the model as typed.
+- Now masked: on `/v1/responses`, the tool calls and tool outputs sent back as history, of every type (function, custom, MCP, shell, local shell, apply patch and others): all their text except types, ids, names, statuses and file or image contents; on chat, the input of custom tool calls; on `/v1/messages`, text documents and search results, also inside a tool result. Before, they reached the model as typed.
 - LiteLLM searched documents and ran tools on its own, and gave the model what came back unmasked. Such requests are now refused (see below).
 - A number that is not above 0 and a base URL that is not `http(s)` stop the start. A wrong API key or a wrong address still shows at the first request.
 - Redis: an address with an unencoded `@` is refused, and Redis errors name only their type.
@@ -27,7 +27,7 @@ Check before you upgrade. Monitor mode does not refuse these.
 - MCP tools the proxy runs itself, without `post_mcp_call` in `mode`. Instead, add `post_mcp_call` (the tool receives labels, not the real values, as in 0.2.2), or run the tool in your application.
 - The `code_interpreter` tool while `code_interpreter_interception` is on. Instead, turn the interception off, or run the code in your application.
 - LiteLLM skills (not tested, they need a code sandbox). Instead, run the code in your application.
-- Your own `fallbacks` that carry `messages` or `input`. Instead, name the fallback models only, or set fallbacks in the proxy config.
+- Your own `fallbacks` that hold anything but model names (a name, or `{"model": "..."}`). Instead, name the fallback models only, or set fallbacks in the proxy config.
 
 LiteLLM also does not start now (a guardrail added while it runs refuses every request instead):
 
