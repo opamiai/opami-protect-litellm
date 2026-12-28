@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
 os.environ.setdefault("OPAMI_API_KEY", "opk_test")
-from opami_guardrail import OpamiProtect, __version__, _get, holdback, note_spellings, restore, split_text, values_of
+from opami_guardrail import RedisStore, OpamiProtect, __version__, _get, holdback, note_spellings, restore, split_text, values_of
 
 NAMES = {"Marta Kowalczyk": "person.name.full", "Henrik Solberg": "person.name.full", "marta@example.com": "contact.email"}
 WORD = {"person.name.full": "PERSON", "contact.email": "EMAIL"}
@@ -2265,6 +2265,98 @@ def test_no_secret_reaches_the_start_error_its_traceback_or_the_log():
             text = said.getvalue()
             assert name in text and SECRET not in text, (name, text[-300:])
             assert name != "OPAMI_REDIS_URL" or "%2F" in text
+
+
+def stops_at_start(settings):
+    try:
+        from_litellm(lambda: proxy_startup_event(settings))
+    except SystemExit as e:
+        return str(e)
+    return ""
+
+
+def test_a_mode_without_pre_call_masks_nothing_so_it_stops_the_start():
+    for mode in ("post_call", "logging_only", "pre_mcp_call", ["post_call", "pre_mcp_call", "post_mcp_call"], [],
+                 NS(tags={"a": "post_call"}, default=None)):
+        assert "pre_call" in stops_at_start({"event_hook": mode}), mode
+        g = from_litellm(lambda: guardrail_as_litellm_makes_it({"event_hook": mode}))  # added while running
+        assert g.broken and getattr(g, "event_hook", None) is None  # it is asked about every event, and refuses
+    for mode in ("pre_call", ["pre_call", "post_call"], None):
+        assert stops_at_start({"event_hook": mode}) == "", mode
+
+
+def test_a_mode_by_tag_without_a_default_warns_at_start():
+    import logging
+    said = []
+    handler = logging.Handler()
+    handler.emit = lambda r: said.append(r.getMessage())
+    logging.getLogger("opami_guardrail").addHandler(handler)
+    try:
+        for default in (None, "post_call"):
+            said.clear()
+            assert stops_at_start({"event_hook": NS(tags={"a": ["pre_call"]}, default=default)}) == ""
+            assert any("not protected" in m for m in said), default
+        said.clear()
+        assert stops_at_start({"event_hook": NS(tags={"a": "pre_call"}, default=["pre_call"])}) == "" and not said
+    finally:
+        logging.getLogger("opami_guardrail").removeHandler(handler)
+
+
+def test_a_request_that_has_litellm_search_documents_is_refused():
+    for extra in ({"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]}, {"vector_store_ids": ["vs_1"]}):
+        g = plugin()
+        req = {"messages": [], "metadata": {}, **extra}
+        for go in (g.apply_guardrail({"texts": ["salary?"]}, req, "request"), g.async_scan_request_attachments(req)):
+            try:
+                asyncio.run(go)
+            except Exception as e:
+                assert "file_search" in str(e) and "unmasked" in str(e), e
+            else:
+                raise AssertionError(extra)
+        assert not g.calls
+    g = plugin()
+    g.monitor = True
+    asyncio.run(g.async_scan_request_attachments({"tools": [{"type": "file_search"}]}))
+
+
+def test_numbers_not_above_zero_and_addresses_that_are_not_http_stop_the_start():
+    for name, key in (("OPAMI_CONVERSATION_TTL", "conversation_ttl_seconds"), ("OPAMI_DEADLINE", "deadline_seconds"),
+                      ("OPAMI_CONNECT_TIMEOUT", "connect_timeout"), ("OPAMI_ALLOW_MAX_SECONDS", "allow_max_seconds")):
+        for value in (-1, 0, "0", "nan", "inf", False):
+            assert name in stops_at_start({key: value}), (name, value)
+        assert stops_at_start({key: 5}) == ""
+    for value in ("0", "-1"):
+        os.environ["OPAMI_CONCURRENCY"] = value
+        try:
+            assert "OPAMI_CONCURRENCY" in stops_at_start({}), value
+        finally:
+            del os.environ["OPAMI_CONCURRENCY"]
+    for url in ("localhost:8000", "api-protect.opami.ai", "ftp://host", "https://"):
+        assert "OPAMI_BASE_URL" in stops_at_start({"api_base": url}), url
+    assert stops_at_start({"api_base": "http://127.0.0.1:1"}) == ""
+
+
+def test_a_redis_address_with_an_unencoded_at_sign_stops_the_start():
+    for url in ("redis://user:a@b@host:6379/0", "redis://:x@host/a@b", "rediss://:p@ss/w@host", "redis://host/0?x=a@b"):
+        assert "%40" in stops_at_start({"redis_url": url}), url
+
+
+def test_a_redis_error_is_told_as_our_own_refusal_with_its_type_only():
+    import traceback
+
+    class Broken(FakeRedis):
+        async def getex(self, *a, **k):
+            raise ConnectionError(f"Error connecting to redis://:{SECRET}@host")
+
+    g = plugin()
+    g.store = RedisStore("redis://unused", 60, b"secret", client=Broken(), refuse=g._refuse)
+    try:
+        asyncio.run(g.apply_guardrail({"texts": ["hello there"]}, {"messages": [], "metadata": {}}, "request"))
+    except Exception as e:
+        text = "".join(traceback.format_exception(e))
+        assert "Opami Protect: Redis cannot be used (ConnectionError)" in str(e) and SECRET not in text, text[-400:]
+    else:
+        raise AssertionError("not refused")
 
 
 if __name__ == "__main__":

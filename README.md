@@ -23,6 +23,8 @@ The plugin works only where LiteLLM runs guardrails: chat completions, messages,
 - `/v1/responses/compact`
 - vector store search
 
+**`file_search` and `vector_store_ids`:** LiteLLM can search your documents itself and give what it finds to the model without calling any guardrail. In protect mode the plugin refuses such a request.
+
 To switch off most of them, give your applications [virtual keys](https://docs.litellm.ai/docs/proxy/virtual_keys) that name the routes they may call (this needs LiteLLM's database). The master key is not limited by this.
 
 ```shell
@@ -34,7 +36,19 @@ Tested on LiteLLM 1.115.1: such a key gets `403` on `/utils/token_counter`, `:co
 
 ## A wrong setup stops the gateway
 
-A missing API key or an invalid setting (in `config.yaml` or the environment) stops LiteLLM at start, with a line in the log that says which. Before 0.2.3 LiteLLM skipped the plugin instead and served every request unmasked.
+These stop LiteLLM at start, with a line in the log that says which:
+
+- no API key, or a key with a space, a line break or a non-ASCII character
+- a value a setting cannot have, in `config.yaml` or the environment: a word that is not one of its choices, a number that is not above 0, a base URL that is not `http://` or `https://`, a Redis address that cannot be read
+- a `mode` without `pre_call`, because text is masked at `pre_call` only
+
+Before 0.2.3 LiteLLM skipped the plugin on a missing key or a wrong value and served every request unmasked.
+
+**These show only at the first request:** a wrong API key, a wrong address that looks right, a Redis that cannot be reached. The requests are refused. One exception: with `OPAMI_ON_ERROR=allow` a wrong API address counts as Opami being unreachable, and requests go to the model unmasked.
+
+**These are not noticed:** a misspelled setting name is ignored. So send a test request after a change.
+
+With two or more uvicorn workers the gateway that stops this way ends with **exit code 0**. Use the restart rule `always` (not `on-failure`), or watch the health route.
 
 While the gateway is running it is never stopped. A guardrail added or changed over LiteLLM's API with a wrong setup stays in place and **refuses every request it is asked about**, until it is fixed or deleted.
 
@@ -43,7 +57,7 @@ Add this guardrail in `config.yaml`. Adding it over LiteLLM's API or UI is diffe
 - On LiteLLM 1.114.2 and, going by its code, earlier versions, the API answers `200` but never loads the plugin: **requests go to the model unmasked.**
 - On 1.115.1 the API refuses it with `400`, unless `config.yaml` lists it under `custom_guardrail_classes: ["opami_guardrail.OpamiProtect"]`. Then it works as described above.
 
-LiteLLM also skips any guardrail whose own fields it cannot read, before the plugin is called. After a change, send a test request and check the log for `Skipping guardrail`.
+LiteLLM also skips any guardrail whose own fields it cannot read, before the plugin is called, and logs `Skipping guardrail`. With `mode` set by tag, give it a `default` with `pre_call`: without one, untagged requests are not protected, and the plugin only warns. A guardrail with `default_on: false` runs only for requests that name it.
 
 ## Install
 

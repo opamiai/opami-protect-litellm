@@ -4,9 +4,14 @@
 
 **Fixes a fail-open. Upgrade.**
 
-- Before, a missing API key or an invalid setting (for example `OPAMI_ON_ERROR=blok` or `OPAMI_MCP_RESTORE=crm`) did not stop the gateway: LiteLLM logged `Skipping guardrail` and started without the plugin, and requests reached the model unmasked. Now LiteLLM does not start.
+- Before, a missing API key or an invalid setting (for example `OPAMI_ON_ERROR=blok` or `OPAMI_MCP_RESTORE=crm`) did not stop the gateway: LiteLLM logged `Skipping guardrail` and started without the plugin, and requests reached the model unmasked. Now LiteLLM does not start. A key with a space, a line break or a non-ASCII character now stops the start too.
+- A `mode` without `pre_call` masked nothing and said nothing. It now stops the start.
+- A request with `file_search` or `vector_store_ids` is refused: LiteLLM searched the documents itself and gave them to the model unmasked.
+- A number that is not above 0 and a base URL that is not `http(s)` stop the start. A wrong API key or a wrong address still shows at the first request.
+- Redis: an address with an unencoded `@` is refused, and Redis errors name only their type.
+- With two or more uvicorn workers a gateway that does not start ends with exit code 0: use the restart rule `always`.
 - While the gateway is running, a guardrail with a wrong setup refuses its requests instead of stopping the gateway.
-- Before, `breaker: off` in `config.yaml` was ignored. Now every setting written there counts, and a value that is not allowed is an error.
+- Before, `breaker: off` in `config.yaml` was ignored. Now it counts.
 - README: the routes where LiteLLM calls no guardrail, so text goes out unmasked, and what adding the plugin over LiteLLM's API does.
 - README: "Nothing is stored at Opami" was too much. Opami keeps no text; it logs request facts: time, size and status.
 

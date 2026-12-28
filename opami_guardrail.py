@@ -417,21 +417,29 @@ class RedisStore:
     Everything is encrypted with a key derived from the Opami API key; Redis sees no name, no value and
     no text. `lock_timeout` must be longer than the longest time one request holds a lock."""
 
-    def __init__(self, url, ttl, secret, lock_timeout=130, client=None):
+    def __init__(self, url, ttl, secret, lock_timeout=130, client=None, refuse=None):
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
         if client is None:
             import redis.asyncio as redis
             client = redis.from_url(url)
         self.r = client
+        self.error = refuse or (lambda reason: RuntimeError(f"Opami Protect: {reason}"))
         self.ttl = int(ttl)
         self.lock_timeout = lock_timeout
         self.f = _Sealer(AESGCM(hashlib.sha256(b"opami-litellm-cache:" + secret).digest()))
         self.mac = hashlib.sha256(b"opami-litellm-stats:" + secret).digest()
 
+    async def _call(self, command):
+        """What Redis or its library says can quote the address, password included: only the error's type goes on."""
+        try:
+            return await command
+        except Exception as e:
+            raise self.error(f"Redis cannot be used ({type(e).__name__})") from None
+
     @asynccontextmanager
     async def lock(self, conv):
         lock = self.r.lock(f"opami:{conv}:lock", timeout=self.lock_timeout, blocking_timeout=self.lock_timeout)
-        if not await lock.acquire():
+        if not await self._call(lock.acquire()):
             raise LockTimeout(conv)
         try:
             yield
@@ -442,11 +450,11 @@ class RedisStore:
                 log.warning("Opami Protect: a Redis lock was lost before release (%s)", type(e).__name__)
 
     async def load(self, conv):
-        raw = await self.r.getex(f"opami:{conv}:s", ex=self.ttl)
+        raw = await self._call(self.r.getex(f"opami:{conv}:s", ex=self.ttl))
         return json.loads(self.f.decrypt(raw)) if raw else None
 
     async def save(self, conv, state):
-        await self.r.set(f"opami:{conv}:s", self.f.encrypt(json.dumps(state).encode()), ex=self.ttl)
+        await self._call(self.r.set(f"opami:{conv}:s", self.f.encrypt(json.dumps(state).encode()), ex=self.ttl))
 
     async def stats_add(self, day, inc):
         """One hash per day, each number its own field, added with HINCRBY: no read, no lock, and the workers of a
@@ -470,8 +478,8 @@ class RedisStore:
     async def stats_read(self, days):
         out = {}
         for day in days:
-            names = await self.r.hgetall(f"opami:statsrows:{day}")
-            counts = await self.r.hgetall(f"opami:stats:{day}")
+            names = await self._call(self.r.hgetall(f"opami:statsrows:{day}"))
+            counts = await self._call(self.r.hgetall(f"opami:stats:{day}"))
             rows = {}
             for fp, sealed in names.items():
                 rows[(fp.decode() if isinstance(fp, bytes) else fp)] = [self.f.decrypt(sealed).decode(), new_tally()]
@@ -595,13 +603,40 @@ def _check_redis_url(url):
     try:
         parts = urlsplit(url)
         parts.port  # raises when it is not a number
-        readable = parts.scheme in ("redis", "rediss", "unix") and not (
-            "@" not in parts.netloc and parts.scheme != "unix" and "@" in parts.path + parts.query + parts.fragment)
+        readable = parts.scheme in ("redis", "rediss", "unix") and (parts.scheme == "unix" or (
+            parts.netloc.count("@") < 2 and "@" not in parts.path + parts.query + parts.fragment))
     except (ValueError, TypeError, AttributeError):
         readable = False
     if not readable:
         raise ValueError("Opami Protect: OPAMI_REDIS_URL cannot be read. It starts with redis://, rediss:// or unix://, and "
                          "special characters in the user name and password are percent-encoded (/ is %2F, # is %23, ? is %3F, @ is %40)")
+
+
+def _modes(value):
+    """The events a `mode` names: a word, a list, or one of those per tag."""
+    values = value if isinstance(value, list) else [value]
+    return {str(getattr(v, "value", v)) for v in values if v is not None}
+
+
+def _check_mode(mode):
+    """Text is masked at pre_call and nowhere else, so a `mode` without it masks nothing and says nothing.
+    None: made by your own code with no mode, which is every event."""
+    if mode is None:
+        return
+    tags, default = _get(mode, "tags"), _get(mode, "default")
+    named = _modes(mode) if tags is None else set().union(_modes(default), *map(_modes, tags.values()))
+    if "pre_call" not in named:
+        raise ValueError("Opami Protect: `mode` has no pre_call, so nothing would be masked. Use mode: [pre_call, post_call], "
+                         "with pre_mcp_call and post_mcp_call for MCP tools")
+    if tags is not None and "pre_call" not in _modes(default):
+        log.warning("Opami Protect: `mode` is set by tag and its default has no pre_call: requests without a matching tag are not protected")
+
+
+def _searches_documents(request_data):
+    """Whether LiteLLM may search a vector store itself for this request and give what it finds to the model."""
+    tools = request_data.get("tools")
+    return bool(request_data.get("vector_store_ids")) or any(
+        _get(t, "type") == "file_search" for t in (tools if isinstance(tools, list) else []))
 
 
 def _proxy_is_starting():
@@ -652,6 +687,12 @@ class OpamiProtect(CustomGuardrail):
         # guardrail stays in place and refuses its requests
         self._refuse_everything(reason, given)
 
+    def _positive(self, value):
+        number = float(value)
+        if not 0 < number < float("inf"):
+            raise ValueError(f"Opami Protect: {self._reading} must be a number above 0")
+        return number
+
     def _refuse_everything(self, reason, given):
         self.broken, self.monitor, self.attachments = reason, False, "block"
         self.mask_response_content = True
@@ -661,8 +702,10 @@ class OpamiProtect(CustomGuardrail):
             base["supported_event_hooks"] = [getattr(GuardrailEventHooks, n) for n in ("pre_call", "post_call", "pre_mcp_call", "post_mcp_call")]
         if CustomGuardrail is object:  # without LiteLLM (tests)
             self.guardrail_name = base.get("guardrail_name")
+            self.event_hook = base.get("event_hook") if "pre_call" in _modes(base.get("event_hook")) else None
             return
         try:
+            _check_mode(base.get("event_hook"))
             CustomGuardrail.__init__(self, **base)
         except Exception:  # the mode itself is what is wrong: take every event
             base.pop("event_hook", None)
@@ -682,18 +725,20 @@ class OpamiProtect(CustomGuardrail):
             raise ValueError("Opami Protect: OPAMI_API_KEY has a space, a line break or another character a key cannot have")
         self._reading = "OPAMI_BASE_URL"
         self.api_base = (api_base or env("OPAMI_BASE_URL") or DEFAULT_API_BASE).rstrip("/")
-        httpx.URL(self.api_base)
+        url = httpx.URL(self.api_base)
+        if url.scheme not in ("http", "https") or not url.host:
+            raise ValueError("Opami Protect: OPAMI_BASE_URL must be an http:// or https:// address")
         self._reading = "OPAMI_EXCLUDE"
         self.model = kwargs.pop("opami_model", None) or env("OPAMI_MODEL") or DEFAULT_MODEL
         exclude = kwargs.pop("exclude", None) or env("OPAMI_EXCLUDE")
         self.exclude = [x.strip() for x in exclude.split(",") if x.strip()] if isinstance(exclude, str) else exclude
         self._reading = "OPAMI_CONVERSATION_TTL"
-        ttl = float(kwargs.pop("conversation_ttl_seconds", None) or env("OPAMI_CONVERSATION_TTL") or 3600)
+        ttl = self._positive(_setting(kwargs, "conversation_ttl_seconds", "OPAMI_CONVERSATION_TTL", 3600))
         # the longest time the calls to the API of one request may take, all of them together
         self._reading = "OPAMI_DEADLINE"
-        self.deadline = float(kwargs.pop("deadline_seconds", None) or env("OPAMI_DEADLINE") or 30)
+        self.deadline = self._positive(_setting(kwargs, "deadline_seconds", "OPAMI_DEADLINE", 30))
         self._reading = "OPAMI_CONNECT_TIMEOUT"
-        self.connect_timeout = float(kwargs.pop("connect_timeout", None) or env("OPAMI_CONNECT_TIMEOUT") or CONNECT_TIMEOUT)
+        self.connect_timeout = self._positive(_setting(kwargs, "connect_timeout", "OPAMI_CONNECT_TIMEOUT", CONNECT_TIMEOUT))
         breaker = str(_setting(kwargs, "breaker", "OPAMI_BREAKER", "on")).lower()
         if breaker not in ("on", "off", "true", "false"):  # YAML reads a bare on and off as true and false
             raise ValueError("Opami Protect: OPAMI_BREAKER must be on or off")
@@ -703,7 +748,7 @@ class OpamiProtect(CustomGuardrail):
         # what protect mode does when the API cannot be reached (not when it refuses: a bad key, no credit, a
         # payload it will not take). "allow" sends the request to the model unmasked. Server configuration only.
         self._reading = "OPAMI_ALLOW_MAX_SECONDS"
-        self.allow_max = float(kwargs.pop("allow_max_seconds", None) or env("OPAMI_ALLOW_MAX_SECONDS") or 300)
+        self.allow_max = self._positive(_setting(kwargs, "allow_max_seconds", "OPAMI_ALLOW_MAX_SECONDS", 300))
         self.on_error = str(_setting(kwargs, "on_error", "OPAMI_ON_ERROR", "block")).lower()
         if self.on_error not in ("block", "allow"):
             raise ValueError("Opami Protect: OPAMI_ON_ERROR must be block or allow")
@@ -719,12 +764,14 @@ class OpamiProtect(CustomGuardrail):
         if redis_url:
             _check_redis_url(redis_url)
         self.secret = self.api_key.encode()
-        self.store = (RedisStore(redis_url, ttl, self.secret, lock_timeout=self.deadline + 30) if redis_url
+        self.store = (RedisStore(redis_url, ttl, self.secret, lock_timeout=self.deadline + 30, refuse=self._refuse) if redis_url
                       else MemoryStore(ttl))
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=self.connect_timeout))
         self._reading = "OPAMI_CONCURRENCY"
         # the API runs a few detections per account at a time; one conversation's calls stay in order
-        self.in_flight = asyncio.Semaphore(int(env("OPAMI_CONCURRENCY") or 4))
+        concurrency = int(env("OPAMI_CONCURRENCY") or 4)
+        self._positive(concurrency)
+        self.in_flight = asyncio.Semaphore(concurrency)
         # files and images are not text: the plugin cannot mask them. "allow" lets them through as they
         # are, "block" refuses the request.
         self.attachments = str(_setting(kwargs, "attachments", "OPAMI_ATTACHMENTS", "allow")).lower()
@@ -750,6 +797,8 @@ class OpamiProtect(CustomGuardrail):
         self._reading = "OPAMI_MCP_RESTORE"
         self.mcp_restore = self._parse_restore(restore_for)
         self._reading = "the guardrail's mode or another of its LiteLLM fields"
+        self._reading = "`mode`"
+        _check_mode(kwargs.get("event_hook"))
         self.mcp_broken = bool(self._missing_for_mcp())
         if self.mcp_broken:
             log.error("Opami Protect: this LiteLLM lacks what MCP coverage needs (%s). Tool results may reach the model unmasked%s.",
@@ -1346,12 +1395,19 @@ class OpamiProtect(CustomGuardrail):
                     self.stats_warned = time.monotonic()
                     log.warning("Opami Protect: the counters could not be written to the store and were dropped (%s)", type(e).__name__)
 
+    def _refuse_document_search(self, request_data):
+        if not self.monitor and _searches_documents(request_data):
+            raise self._refuse("the request uses file_search or vector_store_ids: LiteLLM would search the documents itself "
+                               "and give what it finds to the model unmasked")
+
     async def _apply(self, inputs, request_data, input_type, logging_obj, mcp):
         if mcp:
             return await self._apply_mcp(inputs, request_data, input_type, logging_obj)
         # first of all, also for a request with no text at all
         if input_type == "request" and not self.monitor and self.attachments == "block" and (inputs.get("images") or _has_attachment(request_data)):
             raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
+        if input_type == "request":
+            self._refuse_document_search(request_data)
         texts = inputs.get("texts") or []
         ident = self._identity(request_data)
         if input_type != "request" and not self.monitor:
@@ -1549,11 +1605,15 @@ class OpamiProtect(CustomGuardrail):
         """LiteLLM calls this before the model for every request, while apply_guardrail is not called for
         a request without text (an image alone)."""
         self._check_set_up()
-        if self.attachments == "block" and not self.monitor and _has_attachment(data):
+        try:
+            self._refuse_document_search(data)
+            if self.attachments == "block" and not self.monitor and _has_attachment(data):
+                raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
+        except Exception:
             tally = new_tally()
             tally["refused"] = 1
             await self._record(data, None, False, True, tally)
-            raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
+            raise
 
     async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
         """LiteLLM hands this the content blocks of an MCP tool result, for every guardrail whether or not it was chosen for the
