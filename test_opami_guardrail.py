@@ -2038,6 +2038,47 @@ def test_a_fork_never_takes_the_spelling_typed_on_the_other_branch():
     assert ask(g, rest + [user("Who is on file?")]) == "Ana Silva is a patient."
 
 
+def seen_by_the_api(g):
+    seen, detect = [], g._detect
+
+    async def spy(text, table):
+        seen.append(text)
+        return await detect(text, table)
+    g._detect = spy
+    return seen
+
+
+def test_monitor_mode_still_detects_the_new_turn_of_a_forked_conversation():
+    g = ana_plugin(mode_of_work="monitor")
+    seen = seen_by_the_api(g)
+    start = [SYSTEM, user("Hello.")]
+    ask(g, start, answer="Hi.")
+    rest = start + [{"role": "assistant", "content": "Hi."}]
+    ask(g, rest + [user("Who is Ana?")])
+    ask(g, rest + [user("Who is on file?")])
+    assert seen[-1] == "Who is on file?"
+
+
+def test_a_conversation_stored_by_the_previous_release_goes_on_and_can_fork():
+    g = ana_plugin()
+    start = [SYSTEM, user("Hello.")]
+    ask(g, start, answer="Hi.")
+    for _, record in [*g.store.data.values(), *g.store.ptrs.values()]:  # as 0.2.1 wrote them
+        record.pop("typed", None)
+        record.pop("y", None)
+    rest = start + [{"role": "assistant", "content": "Hi."}]
+    assert ask(g, rest + [user("Who is Ana?")]) == "Ana is a patient."
+    assert ask(g, rest + [user("Who is on file?")]) == "Ana Silva is a patient."
+
+
+def test_an_mcp_call_gets_the_real_value_unless_system_values_are_hidden():
+    for hide, question, want in (("off", "Who is on file?", "Ana Silva"), ("off", "Who is Ana?", "Ana Silva"),
+                                 ("on", "Who is on file?", "[PERSON_1]"), ("on", "Who is Ana?", "Ana")):
+        g = ana_plugin(hide_system_values=hide)
+        ask(g, [SYSTEM, user(question)], litellm_session_id="s")
+        assert mcp_call(g, ["[PERSON_1]"], "request", session="s") == [want], (hide, question)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

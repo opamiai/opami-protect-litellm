@@ -794,8 +794,8 @@ class OpamiProtect(CustomGuardrail):
             memory["table"]["entries"] = entries[:pointer["e"]]
         if "m" in pointer:
             memory["msgs"] = dict(list(memory["msgs"].items())[:pointer["m"]])
-        if "y" in pointer:
-            memory["typed"] = dict(list(memory["typed"].items())[:pointer["y"]])
+        # no "y": the pointer was written before spellings were kept, none was known there
+        memory["typed"] = dict(list((memory.get("typed") or {}).items())[:pointer.get("y", 0)])
         memory["tip"] = []
         return self._key("c", ident.owner, ident.who, os.urandom(8).hex()), memory
 
@@ -1352,7 +1352,10 @@ class OpamiProtect(CustomGuardrail):
         if input_type == "request":
             memory = self._mine(await self.store.load(entry), ident) if entry and self._may_restore(request_data, logging_obj) else None
             if memory:  # only labels the model was shown in this conversation, and only for a tool the operator allows
-                values = {k: v for k, v in values_of(memory["table"]).items() if k in set(memory.get("shown") or [])}
+                shown = memory.get("shown") or []
+                # a tool needs the real value; with hide_system_values it gets what an answer would
+                values = (self._restore_values(memory, shown) if self.hide_system_values
+                          else {k: v for k, v in values_of(memory["table"]).items() if k in set(shown)})
                 inputs["texts"] = [restore(t, values) if isinstance(t, str) else t for t in texts]
             return inputs
         if self.mcp_broken and not self.monitor:

@@ -4,7 +4,7 @@
 
 - **The caller gets their own spelling back.** Before, a label was always restored to the first spelling seen, so a longer name from the system prompt ("Ana Silva") could replace the one the user typed ("Ana"). Now a label is restored to the first spelling that stands in a user, assistant or tool text of the request, remembered for the conversation. Streamed answers and tool call arguments follow the same rule.
 - New setting `OPAMI_HIDE_SYSTEM_VALUES` (`hide_system_values`), `off` by default: `on` leaves the label for a value that stands only in the system or developer prompt.
-- MCP tool calls through the gateway are restored as before.
+- MCP tool call arguments are restored as before by default; with the setting on they follow the same rule as answers.
 
 ## 0.2.1 - 2026-12-21
 
