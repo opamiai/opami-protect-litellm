@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.3 - 2026-12-28
+
+**Fixes a fail-open. Upgrade.**
+
+- Before, a missing API key or an invalid setting (for example `OPAMI_ON_ERROR=blok` or `OPAMI_MCP_RESTORE=crm`) did not stop the gateway: LiteLLM logged `Skipping guardrail` and started without the plugin, and requests reached the model unmasked. Now LiteLLM does not start.
+- While the gateway is running, a guardrail with a wrong setup refuses its requests instead of stopping the gateway.
+- Before, `breaker: off` in `config.yaml` was ignored. Now every setting written there counts, and a value that is not allowed is an error.
+- README: the routes where LiteLLM calls no guardrail, so text goes out unmasked, and what adding the plugin over LiteLLM's API does.
+- README: "Nothing is stored at Opami" was too much. Opami keeps no text; it logs request facts: time, size and status.
+
 ## 0.2.2 - 2026-12-28
 
 - **The caller gets their own spelling back.** Before, a label was always restored to the first spelling seen, so a longer name from the system prompt ("Ana Silva") could replace the one the user typed ("Ana"). Now a label is restored to the first spelling that stands in a user message, else to the first one in another text the caller can see (assistant, tool), remembered for the conversation. Names in Chinese, Japanese and Thai running text are found too. Streamed answers and tool call arguments follow the same rule.

@@ -9,7 +9,7 @@ What it does, per conversation:
   conversation's label table; the API names the labels and returns the updated table.
 
 The label table and the cache of masked messages stay in this gateway: in memory, or in your Redis
-(encrypted) when OPAMI_REDIS_URL is set. The Opami Protect API stores nothing.
+(encrypted) when OPAMI_REDIS_URL is set. The Opami Protect API keeps no text; it logs request facts.
 
 Config (litellm config.yaml):
 
@@ -32,7 +32,7 @@ OPAMI_MONITOR_ON_ERROR (allow, the default, or block: what monitor mode does whe
 OPAMI_ATTACHMENTS (allow or block: what to do with files and images, which cannot be masked),
 OPAMI_HIDE_SYSTEM_VALUES (on or off, default off: a value that stands only in the system or developer prompt stays a label).
 """
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 import argparse
 import asyncio
@@ -572,6 +572,25 @@ class _Breaker:
             self.opened, self.probe_at, self.probe_id = time.monotonic(), None, None
 
 
+def _setting(kwargs, name, variable, default=None):
+    """A setting: what config.yaml says, else the environment, else the default. Not `or`: YAML reads a bare
+    off as False, which must stay what was said and not fall through to the environment."""
+    value = kwargs.pop(name, None)
+    return os.environ.get(variable) or default if value in (None, "") else value
+
+
+def _proxy_is_starting():
+    """Whether this is LiteLLM's proxy loading its config before it serves anything."""
+    frame = sys._getframe()
+    while frame is not None:
+        if frame.f_code.co_name == "_make_mounted_callback":  # one added over the API: stopping would leave no way to fix it
+            return False
+        if frame.f_code.co_name == "proxy_startup_event":
+            return True
+        frame = frame.f_back
+    return False
+
+
 class _Ident:
     """Who is calling: the LiteLLM key (owner) and the end user, if the application names one."""
 
@@ -585,6 +604,45 @@ class OpamiProtect(CustomGuardrail):
     streaming_transform_mode = "incremental_diff"
 
     def __init__(self, api_key=None, api_base=None, **kwargs):
+        # A guardrail whose __init__ raises an Exception is skipped by LiteLLM, which then serves every request
+        # without it. So a setup that is wrong never ends like that inside the proxy.
+        self.broken, self.mcp_seen = None, OrderedDict()
+        given = dict(kwargs)
+        try:
+            self._configure(api_key, api_base, kwargs)
+        except Exception as e:
+            if "guardrail_name" not in given:  # made by your own code, not by LiteLLM from a config: a plain error
+                raise
+            reason = str(e) if str(e).startswith("Opami Protect") else f"Opami Protect: a setting is not valid ({e})"
+            if _proxy_is_starting():
+                message = reason + ". The gateway does not start: without this guardrail, requests would reach the model unmasked."
+                log.critical(message)
+                raise SystemExit(message) from e  # not an Exception: LiteLLM does not catch it
+            # the proxy is serving (a guardrail added or changed while it runs): it must not be stopped, so this
+            # guardrail stays in place and refuses its requests
+            self._refuse_everything(reason, given)
+
+    def _refuse_everything(self, reason, given):
+        self.broken, self.monitor, self.attachments = reason, False, "block"
+        self.mask_response_content = True
+        log.critical("%s. This guardrail refuses every request it is asked about until its setup is fixed.", reason)
+        base = {k: given[k] for k in ("guardrail_name", "event_hook", "default_on") if k in given}
+        if GuardrailEventHooks is not None:
+            base["supported_event_hooks"] = [getattr(GuardrailEventHooks, n) for n in ("pre_call", "post_call", "pre_mcp_call", "post_mcp_call")]
+        if CustomGuardrail is object:  # without LiteLLM (tests)
+            self.guardrail_name = base.get("guardrail_name")
+            return
+        try:
+            CustomGuardrail.__init__(self, **base)
+        except Exception:  # the mode itself is what is wrong: take every event
+            base.pop("event_hook", None)
+            CustomGuardrail.__init__(self, **base)
+
+    def _check_set_up(self):
+        if self.broken:
+            raise self._refuse("this guardrail is not set up correctly (see the gateway log)")
+
+    def _configure(self, api_key, api_base, kwargs):
         env = os.environ.get
         self.api_key = api_key or env("OPAMI_API_KEY")
         if not self.api_key:
@@ -597,23 +655,22 @@ class OpamiProtect(CustomGuardrail):
         # the longest time the calls to the API of one request may take, all of them together
         self.deadline = float(kwargs.pop("deadline_seconds", None) or env("OPAMI_DEADLINE") or 30)
         self.connect_timeout = float(kwargs.pop("connect_timeout", None) or env("OPAMI_CONNECT_TIMEOUT") or CONNECT_TIMEOUT)
-        breaker = (kwargs.pop("breaker", None) or env("OPAMI_BREAKER") or "on").lower()
-        if breaker not in ("on", "off"):
+        breaker = str(_setting(kwargs, "breaker", "OPAMI_BREAKER", "on")).lower()
+        if breaker not in ("on", "off", "true", "false"):  # YAML reads a bare on and off as true and false
             raise ValueError("Opami Protect: OPAMI_BREAKER must be on or off")
+        breaker = "on" if breaker in ("on", "true") else "off"
         self.breaker = _Breaker(breaker == "on")
         self.health, self.health_at = True, None  # the last answer of the health request, and when it was got
         # what protect mode does when the API cannot be reached (not when it refuses: a bad key, no credit, a
         # payload it will not take). "allow" sends the request to the model unmasked. Server configuration only.
         self.allow_max = float(kwargs.pop("allow_max_seconds", None) or env("OPAMI_ALLOW_MAX_SECONDS") or 300)
-        self.on_error = (kwargs.pop("on_error", None) or env("OPAMI_ON_ERROR") or "block").lower()
+        self.on_error = str(_setting(kwargs, "on_error", "OPAMI_ON_ERROR", "block")).lower()
         if self.on_error not in ("block", "allow"):
             raise ValueError("Opami Protect: OPAMI_ON_ERROR must be block or allow")
         if self.on_error == "allow" and breaker == "off":  # the breaker is what bounds how long allow may run
             raise ValueError("Opami Protect: OPAMI_ON_ERROR=allow needs OPAMI_BREAKER=on: the breaker times the outage that OPAMI_ALLOW_MAX_SECONDS limits")
         # "on": a value that stands only in the system or developer prompt is not put back, its label stays
-        hide = kwargs.pop("hide_system_values", None)
-        # not `or`: YAML reads a bare off as False, and a setting in the config beats the environment
-        hide = str(env("OPAMI_HIDE_SYSTEM_VALUES") or "off" if hide in (None, "") else hide).lower()
+        hide = str(_setting(kwargs, "hide_system_values", "OPAMI_HIDE_SYSTEM_VALUES", "off")).lower()
         if hide not in ("on", "off", "true", "false"):  # YAML reads a bare on and off as true and false
             raise ValueError("Opami Protect: OPAMI_HIDE_SYSTEM_VALUES must be on or off")
         self.hide_system_values = hide in ("on", "true")
@@ -626,25 +683,24 @@ class OpamiProtect(CustomGuardrail):
         self.in_flight = asyncio.Semaphore(int(env("OPAMI_CONCURRENCY") or 4))
         # files and images are not text: the plugin cannot mask them. "allow" lets them through as they
         # are, "block" refuses the request.
-        self.attachments = (kwargs.pop("attachments", None) or env("OPAMI_ATTACHMENTS") or "allow").lower()
+        self.attachments = str(_setting(kwargs, "attachments", "OPAMI_ATTACHMENTS", "allow")).lower()
         if self.attachments not in ("allow", "block"):
             raise ValueError("Opami Protect: OPAMI_ATTACHMENTS must be allow or block")
         # "protect" masks; "monitor" detects and counts, and sends the original text on
-        self.mode = (kwargs.pop("mode_of_work", None) or env("OPAMI_MODE") or "protect").lower()
+        self.mode = str(_setting(kwargs, "mode_of_work", "OPAMI_MODE", "protect")).lower()
         if self.mode not in ("protect", "monitor"):
             raise ValueError("Opami Protect: OPAMI_MODE must be protect or monitor")
         self.monitor = self.mode == "monitor"
         # what monitor mode does when Opami Protect fails: monitoring must not take a gateway down, so it lets the request through
-        self.monitor_on_error = (kwargs.pop("monitor_on_error", None) or env("OPAMI_MONITOR_ON_ERROR") or "allow").lower()
+        self.monitor_on_error = str(_setting(kwargs, "monitor_on_error", "OPAMI_MONITOR_ON_ERROR", "allow")).lower()
         if self.monitor_on_error not in ("allow", "block"):
             raise ValueError("Opami Protect: OPAMI_MONITOR_ON_ERROR must be allow or block")
         self.pending_stats, self.rows_seen, self.flusher, self.stats_warned = {}, {}, None, None  # counters not yet written; time of the last warning
         self.models, self.models_at = None, None
-        self.mcp_seen = OrderedDict()  # id of a request object LiteLLM asked an MCP event about -> (object, event, time)
         self.pending = OrderedDict()  # (LiteLLM call id, caller) -> what this call needs again when its answer comes
         self.anon = os.urandom(16).hex()  # keeps callers with no key apart from every other process's
         self.warned = False
-        restore_for = (kwargs.pop("mcp_restore", None) or env("OPAMI_MCP_RESTORE") or "all")
+        restore_for = _setting(kwargs, "mcp_restore", "OPAMI_MCP_RESTORE", "all")
         # which MCP tools may receive real values in their arguments: all, none, or exact pairs `server/tool`,
         # a whole server `server/*`, or a tool of any server `*/tool`. No other form.
         self.mcp_restore = self._parse_restore(restore_for)
@@ -655,7 +711,7 @@ class OpamiProtect(CustomGuardrail):
         if GuardrailEventHooks is not None:
             kwargs.setdefault("supported_event_hooks", [getattr(GuardrailEventHooks, n) for n in
                                                         ("pre_call", "post_call", "pre_mcp_call", "post_mcp_call")])
-        super().__init__(**kwargs)
+        super().__init__(**(kwargs if CustomGuardrail is not object else {}))
         # The plugin rewrites answers. On routes whose streams LiteLLM translates (the Anthropic Messages API,
         # /v1/messages) LiteLLM hands a stream to the guardrail's own hook below only when this is set;
         # otherwise it runs a path that checks the stream and drops every rewrite, labels included.
@@ -1105,6 +1161,7 @@ class OpamiProtect(CustomGuardrail):
         return str(getattr(kind, "value", kind)) == "call_mcp_tool"
 
     async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        self._check_set_up()
         mcp = self._is_mcp(request_data, logging_obj)
         counted = (input_type == "request") != mcp  # a request, or the result of an MCP tool
         tally, error = new_tally(), None
@@ -1445,6 +1502,7 @@ class OpamiProtect(CustomGuardrail):
     async def async_scan_request_attachments(self, data, call_type=None, **kwargs):
         """LiteLLM calls this before the model for every request, while apply_guardrail is not called for
         a request without text (an image alone)."""
+        self._check_set_up()
         if self.attachments == "block" and not self.monitor and _has_attachment(data):
             tally = new_tally()
             tally["refused"] = 1
@@ -1460,7 +1518,7 @@ class OpamiProtect(CustomGuardrail):
           and goes on as it is with allow.
         Monitor mode leaves the result as it is."""
         blocks = getattr(response_obj, "mcp_tool_call_response", None)
-        if self.monitor or not isinstance(blocks, list) or not isinstance(kwargs, dict):
+        if self.broken or self.monitor or not isinstance(blocks, list) or not isinstance(kwargs, dict):
             return None
         kind = lambda b: str(_get(b, "type"))
         resource_text = lambda b: _get(_get(b, "resource"), "text") if kind(b) == "resource" else None
@@ -1603,6 +1661,7 @@ class OpamiProtect(CustomGuardrail):
         """LiteLLM passes every streamed answer of a chat completion or a Responses call through here. For
         these LiteLLM's own stream handling for guardrails restores neither tool-call arguments nor Responses
         text. What is held back is released when the stream ends, also when it ends with an error."""
+        self._check_set_up()
         ident = self._identity(request_data)
         state = self._get_call(request_data, ident)
         if self.monitor:  # nothing is restored, the answer is only noted as known history

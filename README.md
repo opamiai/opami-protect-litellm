@@ -9,9 +9,41 @@ What it does:
 - **Short forms follow the full name.** "Marta" takes the label of "Marta Kowalczyk", "Mr Solberg" that of "Henrik Solberg", when exactly one known name matches. If two names match, the short form gets a label of its own.
 - **Answers come back with the real values**, streamed answers included, and tool-call arguments too.
 - **Only new text is sent to Opami Protect.** Messages the plugin has already masked are served from its memory, and the model's own answers are never sent. You are billed for new text only.
-- **Nothing is stored at Opami.** The table of labels and the masked messages stay in your gateway: in memory, or encrypted in your own Redis. With each new text the plugin sends the conversation's table to the Opami Protect API, which names the labels and returns the updated table. The API keeps none of it.
+- **Opami keeps no text. It logs request facts: time, size and status.** The table of labels and the masked messages stay in your gateway: in memory, or encrypted in your own Redis. With each new text the plugin sends the conversation's table to the Opami Protect API, which names the labels and returns the updated table. The API keeps no text of it.
 
 It does not catch everything, and we show how much on [OpamiBench](https://bench.opami.ai/opamibench/). Labels are pseudonymisation, not anonymity: what the detector misses stays in the text, and the rest of the text can still identify a person.
+
+## Routes that send your text unmasked
+
+The plugin works only where LiteLLM runs guardrails: chat completions, messages, responses, completions and the other routes it guards. **On these routes LiteLLM never calls it, and your text goes to the provider as typed:**
+
+- token counting: `/v1/messages/count_tokens`, `:countTokens`, `/utils/token_counter?call_endpoint=true`, `/v1/responses/input_tokens`. Coding tools may call these on their own.
+- pass-through: `/anthropic/*`, `/openai/*` and the other provider pass-through routes
+- `/v1/moderations` and image generation
+- `/v1/responses/compact`
+- vector store search
+
+To switch off most of them, give your applications [virtual keys](https://docs.litellm.ai/docs/proxy/virtual_keys) that name the routes they may call (this needs LiteLLM's database). The master key is not limited by this.
+
+```shell
+curl http://localhost:4000/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" \
+  -d '{"allowed_routes": ["/v1/chat/completions", "/v1/messages", "/v1/responses"]}'
+```
+
+Tested on LiteLLM 1.115.1: such a key gets `403` on `/utils/token_counter`, `:countTokens`, pass-through, moderations, image generation and vector store search. It **still reaches** `/v1/messages/count_tokens`, `/v1/responses/input_tokens` and `/v1/responses/compact`, because they sit under allowed paths, and `disable_token_counter: true` did not stop them either. Block those three in a reverse proxy in front of LiteLLM (not tested by us).
+
+## A wrong setup stops the gateway
+
+A missing API key or an invalid setting (in `config.yaml` or the environment) stops LiteLLM at start, with a line in the log that says which. Before 0.2.3 LiteLLM skipped the plugin instead and served every request unmasked.
+
+While the gateway is running it is never stopped. A guardrail added or changed over LiteLLM's API with a wrong setup stays in place and **refuses every request it is asked about**, until it is fixed or deleted.
+
+Add this guardrail in `config.yaml`. Adding it over LiteLLM's API or UI is different:
+
+- On LiteLLM 1.114.2 and, going by its code, earlier versions, the API answers `200` but never loads the plugin: **requests go to the model unmasked.**
+- On 1.115.1 the API refuses it with `400`, unless `config.yaml` lists it under `custom_guardrail_classes: ["opami_guardrail.OpamiProtect"]`. Then it works as described above.
+
+LiteLLM also skips any guardrail whose own fields it cannot read, before the plugin is called. After a change, send a test request and check the log for `Skipping guardrail`.
 
 ## Install
 

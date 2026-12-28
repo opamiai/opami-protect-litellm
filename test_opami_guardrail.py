@@ -2169,6 +2169,59 @@ def test_a_setting_in_the_config_beats_the_environment_also_when_it_is_off():
         del os.environ["OPAMI_HIDE_SYSTEM_VALUES"]
 
 
+# ---- a wrong setup never leaves the proxy running without the guardrail
+
+BAD_SETUPS = ({"api_key": None}, {"on_error": "blok"}, {"mcp_restore": "crm"}, {"breaker": "maybe"}, {"attachments": "blok"},
+              {"mode_of_work": "monitr"}, {"monitor_on_error": False}, {"on_error": False}, {"deadline_seconds": "soon"})
+
+
+def from_litellm(fn):
+    """Runs `fn` with no key in the environment."""
+    key = os.environ.pop("OPAMI_API_KEY")
+    try:
+        return fn()
+    finally:
+        os.environ["OPAMI_API_KEY"] = key
+
+
+def guardrail_as_litellm_makes_it(settings):
+    return OpamiProtect(**{"api_key": "opk_test", "guardrail_name": "opami-protect", "default_on": True, **settings})
+
+
+def proxy_startup_event(settings):  # the name of LiteLLM's startup function
+    return guardrail_as_litellm_makes_it(settings)
+
+
+def test_a_wrong_setup_stops_the_proxy_at_start_with_an_error_that_litellm_does_not_catch():
+    for bad in BAD_SETUPS:
+        try:
+            from_litellm(lambda: proxy_startup_event(bad))
+        except SystemExit as e:
+            assert "does not start" in str(e) and "Opami Protect" in str(e), e
+        else:
+            raise AssertionError(bad)
+
+
+def test_a_wrong_setup_while_the_proxy_runs_refuses_the_requests_and_stops_nothing():
+    for bad in BAD_SETUPS + ({"event_hook": "pre_cal"},):
+        g = from_litellm(lambda: guardrail_as_litellm_makes_it(bad))
+        if not g.broken:
+            assert "event_hook" in bad  # only LiteLLM knows the modes
+            continue
+        for direction in ("request", "response"):
+            try:
+                asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk"]}, {"messages": []}, direction))
+            except Exception as e:
+                assert "not set up correctly" in str(e)
+            else:
+                raise AssertionError(bad)
+
+
+def test_breaker_off_in_the_config_is_off():
+    assert OpamiProtect(api_key="opk_test", breaker=False).breaker.on is False
+    assert OpamiProtect(api_key="opk_test", breaker=True).breaker.on is True
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
