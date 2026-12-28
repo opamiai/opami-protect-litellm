@@ -18,3 +18,8 @@ guardrails:
 # To see what private data leaves through the gateway before you mask it, start LiteLLM with
 #   OPAMI_MODE=monitor
 # and read the weekly report (it needs OPAMI_REDIS_URL): python -m opami_guardrail report --days 7
+
+# The answer uses the caller's own spelling of a name. A value that stands only in the system or developer
+# prompt is put back too. To leave its label in the answer instead, start LiteLLM with
+#   OPAMI_HIDE_SYSTEM_VALUES=on
+# MCP tool calls get the real value by default; with the setting on they follow the same rule as answers.

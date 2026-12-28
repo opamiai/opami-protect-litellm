@@ -29,9 +29,10 @@ a dead API for a while, default on), OPAMI_ON_ERROR (block, the default, or allo
 API cannot be reached; allow sends the request to the model unmasked), OPAMI_ALLOW_MAX_SECONDS (300),
 OPAMI_MODE (protect, the default, or monitor: detect and count, send the original text on),
 OPAMI_MONITOR_ON_ERROR (allow, the default, or block: what monitor mode does when Opami Protect fails),
-OPAMI_ATTACHMENTS (allow or block: what to do with files and images, which cannot be masked).
+OPAMI_ATTACHMENTS (allow or block: what to do with files and images, which cannot be masked),
+OPAMI_HIDE_SYSTEM_VALUES (on or off, default off: a value that stands only in the system or developer prompt stays a label).
 """
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 import argparse
 import asyncio
@@ -76,6 +77,66 @@ def restore(text, values):
         return text
     values = {k.upper(): v for k, v in values.items()}
     return LABEL_RX.sub(lambda m: values.get(m.group(0).upper(), m.group(0)), text)
+
+
+def caller_texts(request_data):
+    """The texts of a request the caller can see, in order, as two lists: what user messages say, and the rest
+    (assistant and tool texts, tool results inside a user message included). Not the system or developer prompt
+    (also not `system` of Anthropic or `instructions` of Responses, which are never read here)."""
+    typed, other = [], []
+
+    def walk(value, into):
+        if isinstance(value, str):
+            into.append(value)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v, into)
+        elif isinstance(value, dict):
+            kind = str(value.get("type"))
+            into = other if kind.endswith(("tool_result", "tool_use", "_output", "_call")) else into
+            for v in value.values():
+                walk(v, into)
+
+    for field in ("messages", "input", "prompt"):
+        items = request_data.get(field)
+        for m in items if isinstance(items, list) else [items]:
+            if isinstance(m, str):
+                typed.append(m)
+            elif isinstance(m, dict) and m.get("role") not in ("system", "developer"):
+                kind = str(m.get("type"))
+                # an item of Responses with no role is the user's input, unless it is a call, its result or reasoning
+                mine = m.get("role") == "user" or (m.get("role") is None and kind in ("None", "message", "input_text"))
+                for name in ("content", "output", "arguments", "text", "tool_calls", "function_call"):
+                    walk(m.get(name), typed if mine else other)
+    return typed, other
+
+
+# scripts written without spaces between words: Thai, Japanese kana, Chinese characters
+UNSPACED = "\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\U00020000-\U0003ffff"
+# a word character that runs on from a spelling: any, except of those scripts
+JOINED = rf"[^\W{UNSPACED}]"
+
+
+def note_spellings(table, texts, seen):
+    """Adds to `seen` (label -> spelling) the first spelling of each label that stands in `texts`, as whole words.
+    In a script written without spaces, and next to one, no space is needed around it."""
+    labels = {}
+    for e in (table or {}).get("entries") or []:
+        labels.setdefault(e["text"], e["placeholder"])
+    if not labels:
+        return
+
+    # longest first, so that "Ana" is not found inside "Ana Silva"; grouped by first character, and the two
+    # checks around the whole group: inside every name they made the search many times slower
+    groups = {}
+    for name in sorted(labels, key=len, reverse=True):
+        groups.setdefault(name[0], []).append(re.escape(name[1:]))
+    names = "|".join(f"{re.escape(c)}(?:{'|'.join(rest)})" for c, rest in groups.items())
+    first = "".join(map(re.escape, groups))
+    rx = re.compile(f"(?=[{first}])(?:(?<!{JOINED})|(?=[{UNSPACED}]))(?:{names})(?:(?!{JOINED})|(?<=[{UNSPACED}]))")
+    for text in texts:
+        for found in rx.findall(text):
+            seen.setdefault(labels[found], found)
 
 
 def holdback(text):
@@ -549,6 +610,13 @@ class OpamiProtect(CustomGuardrail):
             raise ValueError("Opami Protect: OPAMI_ON_ERROR must be block or allow")
         if self.on_error == "allow" and breaker == "off":  # the breaker is what bounds how long allow may run
             raise ValueError("Opami Protect: OPAMI_ON_ERROR=allow needs OPAMI_BREAKER=on: the breaker times the outage that OPAMI_ALLOW_MAX_SECONDS limits")
+        # "on": a value that stands only in the system or developer prompt is not put back, its label stays
+        hide = kwargs.pop("hide_system_values", None)
+        # not `or`: YAML reads a bare off as False, and a setting in the config beats the environment
+        hide = str(env("OPAMI_HIDE_SYSTEM_VALUES") or "off" if hide in (None, "") else hide).lower()
+        if hide not in ("on", "off", "true", "false"):  # YAML reads a bare on and off as true and false
+            raise ValueError("Opami Protect: OPAMI_HIDE_SYSTEM_VALUES must be on or off")
+        self.hide_system_values = hide in ("on", "true")
         redis_url = kwargs.pop("redis_url", None) or env("OPAMI_REDIS_URL")
         self.secret = self.api_key.encode()
         self.store = (RedisStore(redis_url, ttl, self.secret, lock_timeout=self.deadline + 30) if redis_url
@@ -754,6 +822,9 @@ class OpamiProtect(CustomGuardrail):
             memory["table"]["entries"] = entries[:pointer["e"]]
         if "m" in pointer:
             memory["msgs"] = dict(list(memory["msgs"].items())[:pointer["m"]])
+        # no "y": the pointer was written before spellings were kept, none was known there
+        for name, at in (("typed", "y"), ("seen", "z")):
+            memory[name] = dict(list((memory.get(name) or {}).items())[:pointer.get(at, 0)])
         memory["tip"] = []
         return self._key("c", ident.owner, ident.who, os.urandom(8).hex()), memory
 
@@ -763,7 +834,8 @@ class OpamiProtect(CustomGuardrail):
         memory["o"], memory["tip"] = self._tag(ident), [*same, key]
         await self.store.save(conv, memory)
         await self.store.save(key, {"ptr": conv, "e": len((memory.get("table") or {}).get("entries") or []),
-                                    "m": len(memory["msgs"]), "o": self._tag(ident)})
+                                    "m": len(memory["msgs"]), "y": len(memory.get("typed") or {}),
+                                    "z": len(memory.get("seen") or {}), "o": self._tag(ident)})
 
     async def _link_response(self, ident, response_id, state):
         """The next request of a Responses API conversation names this answer in previous_response_id:
@@ -774,6 +846,14 @@ class OpamiProtect(CustomGuardrail):
             memory = self._mine(await self.store.load(state["conv"]), ident)
             if memory:
                 await self._link(ident, self._response_key(ident, response_id), state["conv"], memory, same=[state["entry"]])
+
+    def _restore_values(self, memory, shown):
+        """label -> what the caller gets back for it, only for the labels in `shown`: the spelling of a user message,
+        else of another text the caller sent, else (unless hide_system_values) the first spelling seen."""
+        values = {} if self.hide_system_values else values_of(memory["table"])
+        values.update(memory.get("seen") or {})
+        values.update(memory.get("typed") or {})
+        return {k: v for k, v in values.items() if k in set(shown)}
 
     async def _remember(self, state, ident, pairs):
         """The application will send these answers back as history: remember their masked versions, also
@@ -1224,6 +1304,8 @@ class OpamiProtect(CustomGuardrail):
                     _deadline.reset(token)
                 if not self.monitor:  # the labels this conversation has shown to the model: all an MCP call may restore
                     memory["shown"] = sorted(set(memory.get("shown") or []) | shown)
+                    for name, said in zip(("typed", "seen"), caller_texts(request_data)):
+                        note_spellings(memory["table"], said, memory.setdefault(name, {}))
                 if named:
                     memory["o"] = self._tag(ident)
                     await self.store.save(conv, memory)
@@ -1245,7 +1327,7 @@ class OpamiProtect(CustomGuardrail):
             return inputs
         # only labels this very call showed to the model are put back: a label from elsewhere, or
         # one the user typed, stays as it is
-        values = {k: v for k, v in values_of(memory["table"]).items() if k in set(state["shown"])}
+        values = self._restore_values(memory, state["shown"])
         escaped = _escaped(values)
 
         async def restore_one(s):
@@ -1302,7 +1384,10 @@ class OpamiProtect(CustomGuardrail):
         if input_type == "request":
             memory = self._mine(await self.store.load(entry), ident) if entry and self._may_restore(request_data, logging_obj) else None
             if memory:  # only labels the model was shown in this conversation, and only for a tool the operator allows
-                values = {k: v for k, v in values_of(memory["table"]).items() if k in set(memory.get("shown") or [])}
+                shown = memory.get("shown") or []
+                # a tool needs the real value; with hide_system_values it gets what an answer would
+                values = (self._restore_values(memory, shown) if self.hide_system_values
+                          else {k: v for k, v in values_of(memory["table"]).items() if k in set(shown)})
                 inputs["texts"] = [restore(t, values) if isinstance(t, str) else t for t in texts]
             return inputs
         if self.mcp_broken and not self.monitor:
@@ -1540,7 +1625,7 @@ class OpamiProtect(CustomGuardrail):
                 await self._remember(state, ident, [(t, None) for t in said.values()])
             return
         memory = self._mine(await self.store.load(state["conv"]), ident) if state else None
-        values = {k: v for k, v in values_of(memory["table"]).items() if k in set(state["shown"])} if memory else {}
+        values = self._restore_values(memory, state["shown"]) if memory else {}
         streams, sse, linked, finished = {}, _SSE(values), False, False
         try:
             try:
