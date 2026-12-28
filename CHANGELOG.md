@@ -5,8 +5,9 @@
 **Fixes a fail-open. Upgrade.**
 
 - Before, a missing API key or an invalid setting (for example `OPAMI_ON_ERROR=blok` or `OPAMI_MCP_RESTORE=crm`) did not stop the gateway: LiteLLM logged `Skipping guardrail` and started without the plugin, and requests reached the model unmasked. Now LiteLLM does not start. A key with a space, a line break or a non-ASCII character now stops the start too.
-- A `mode` without `pre_call` masked nothing and said nothing. It now stops the start.
-- A request with `file_search` or `vector_store_ids` is refused: LiteLLM searched the documents itself and gave them to the model unmasked.
+- A `mode` without `pre_call` masked nothing and said nothing. It now stops the start. With `mode` set by tag, the `default` and every tag need `pre_call`.
+- A request is refused when it, or the model's settings, has `vector_store_ids` (also on any tool) or a `file_search` tool: LiteLLM searched the documents itself, and on some routes gave them to the model unmasked.
+- A request with an MCP tool this proxy runs itself is refused: without the MCP events in `mode`, the tool's result reached the model unmasked.
 - A number that is not above 0 and a base URL that is not `http(s)` stop the start. A wrong API key or a wrong address still shows at the first request.
 - Redis: an address with an unencoded `@` is refused, and Redis errors name only their type.
 - With two or more uvicorn workers a gateway that does not start ends with exit code 0: use the restart rule `always`.

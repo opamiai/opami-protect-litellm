@@ -623,20 +623,54 @@ def _check_mode(mode):
     None: made by your own code with no mode, which is every event."""
     if mode is None:
         return
-    tags, default = _get(mode, "tags"), _get(mode, "default")
-    named = _modes(mode) if tags is None else set().union(_modes(default), *map(_modes, tags.values()))
-    if "pre_call" not in named:
-        raise ValueError("Opami Protect: `mode` has no pre_call, so nothing would be masked. Use mode: [pre_call, post_call], "
-                         "with pre_mcp_call and post_mcp_call for MCP tools")
-    if tags is not None and "pre_call" not in _modes(default):
-        log.warning("Opami Protect: `mode` is set by tag and its default has no pre_call: requests without a matching tag are not protected")
+    tags = _get(mode, "tags")
+    places = [("", mode)] if tags is None else [(" in the default", _get(mode, "default")),
+                                                 *((f" in the tag {tag!r}", value) for tag, value in tags.items())]
+    for place, value in places:
+        if "pre_call" not in _modes(value):
+            raise ValueError(f"Opami Protect: `mode` has no pre_call{place}, so nothing would be masked there. Use mode: "
+                             "[pre_call, post_call], with pre_mcp_call and post_mcp_call for MCP tools")
 
 
-def _searches_documents(request_data):
-    """Whether LiteLLM may search a vector store itself for this request and give what it finds to the model."""
-    tools = request_data.get("tools")
-    return bool(request_data.get("vector_store_ids")) or any(
-        _get(t, "type") == "file_search" for t in (tools if isinstance(tools, list) else []))
+def _request_parts(request_data):
+    """The request, and its `extra_body`, which LiteLLM sends to the model too."""
+    extra = request_data.get("extra_body")
+    return [request_data, extra] if isinstance(extra, dict) else [request_data]
+
+
+def _offered_tools(request_data):
+    """Every tool a request defines: in `tools`, and in the `input` items that add or replace tools."""
+    found = []
+    for part in _request_parts(request_data):
+        found.append(part.get("tools"))
+        items = part.get("input")
+        for item in items if isinstance(items, list) else []:
+            if _get(item, "type") == "additional_tools":
+                found.append(_get(item, "tools"))
+            elif _get(item, "type") == "configuration_update":
+                for key in ("add", "replace"):
+                    entries = _get(_get(item, "tools"), key)
+                    found.append([_get(e, "definition") for e in entries] if isinstance(entries, list) else None)
+    return [tool for tools in found if isinstance(tools, list) for tool in tools]
+
+
+async def _proxy_runs(mcp_tools):
+    """Whether LiteLLM itself would call one of these MCP tools and give the model its result."""
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+    return any(await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(mcp_tools))
+
+
+async def _unchecked_tools(request_data):
+    """Why this request would give the model text no guardrail saw, or None."""
+    tools = _offered_tools(request_data)
+    if any(part.get("vector_store_ids") for part in _request_parts(request_data) + tools if isinstance(part, dict)) or any(
+            _get(t, "type") == "file_search" for t in tools):
+        return ("the request uses file_search or vector_store_ids: LiteLLM would search the documents itself "
+                "and give what it finds to the model unmasked")
+    mcp = [t for t in tools if _get(t, "type") == "mcp"]
+    if mcp and await _proxy_runs(mcp):
+        return "the request has MCP tools this proxy runs itself, and it cannot check their results"
+    return None
 
 
 def _proxy_is_starting():
@@ -1395,10 +1429,11 @@ class OpamiProtect(CustomGuardrail):
                     self.stats_warned = time.monotonic()
                     log.warning("Opami Protect: the counters could not be written to the store and were dropped (%s)", type(e).__name__)
 
-    def _refuse_document_search(self, request_data):
-        if not self.monitor and _searches_documents(request_data):
-            raise self._refuse("the request uses file_search or vector_store_ids: LiteLLM would search the documents itself "
-                               "and give what it finds to the model unmasked")
+    async def _refuse_unchecked_tools(self, request_data):
+        if not self.monitor:
+            why = await _unchecked_tools(request_data)
+            if why:
+                raise self._refuse(why)
 
     async def _apply(self, inputs, request_data, input_type, logging_obj, mcp):
         if mcp:
@@ -1407,7 +1442,7 @@ class OpamiProtect(CustomGuardrail):
         if input_type == "request" and not self.monitor and self.attachments == "block" and (inputs.get("images") or _has_attachment(request_data)):
             raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
         if input_type == "request":
-            self._refuse_document_search(request_data)
+            await self._refuse_unchecked_tools(request_data)
         texts = inputs.get("texts") or []
         ident = self._identity(request_data)
         if input_type != "request" and not self.monitor:
@@ -1606,7 +1641,7 @@ class OpamiProtect(CustomGuardrail):
         a request without text (an image alone)."""
         self._check_set_up()
         try:
-            self._refuse_document_search(data)
+            await self._refuse_unchecked_tools(data)
             if self.attachments == "block" and not self.monitor and _has_attachment(data):
                 raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
         except Exception:
@@ -1614,6 +1649,15 @@ class OpamiProtect(CustomGuardrail):
             tally["refused"] = 1
             await self._record(data, None, False, True, tally)
             raise
+
+    async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        """LiteLLM calls this with the settings of the chosen model merged into the request: a vector store or a
+        tool set there is in no request a guardrail sees."""
+        if self.should_run_guardrail(data=kwargs, event_type=getattr(GuardrailEventHooks, "pre_call", "pre_call")):
+            self._check_set_up()
+            await self._refuse_unchecked_tools(kwargs)
+        parent = getattr(super(), "async_pre_call_deployment_hook", None)
+        return await parent(kwargs, call_type) if parent else kwargs
 
     async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
         """LiteLLM hands this the content blocks of an MCP tool result, for every guardrail whether or not it was chosen for the

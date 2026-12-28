@@ -2285,21 +2285,13 @@ def test_a_mode_without_pre_call_masks_nothing_so_it_stops_the_start():
         assert stops_at_start({"event_hook": mode}) == "", mode
 
 
-def test_a_mode_by_tag_without_a_default_warns_at_start():
-    import logging
-    said = []
-    handler = logging.Handler()
-    handler.emit = lambda r: said.append(r.getMessage())
-    logging.getLogger("opami_guardrail").addHandler(handler)
-    try:
-        for default in (None, "post_call"):
-            said.clear()
-            assert stops_at_start({"event_hook": NS(tags={"a": ["pre_call"]}, default=default)}) == ""
-            assert any("not protected" in m for m in said), default
-        said.clear()
-        assert stops_at_start({"event_hook": NS(tags={"a": "pre_call"}, default=["pre_call"])}) == "" and not said
-    finally:
-        logging.getLogger("opami_guardrail").removeHandler(handler)
+def test_a_mode_by_tag_needs_pre_call_in_the_default_and_in_every_tag():
+    for tags, default, named in (({"a": "pre_call"}, None, "default"), ({"a": "pre_call"}, "post_call", "default"),
+                                 ({"a": "pre_call", "batch": "post_call"}, "pre_call", "batch"),
+                                 ({"batch": ["post_call", "pre_mcp_call"]}, ["pre_call"], "batch"), ({"batch": []}, "pre_call", "batch")):
+        said = stops_at_start({"event_hook": NS(tags=tags, default=default)})
+        assert "pre_call" in said and named in said, (tags, default, said)
+    assert stops_at_start({"event_hook": NS(tags={"a": "pre_call"}, default=["pre_call", "post_call"])}) == ""
 
 
 def test_a_request_that_has_litellm_search_documents_is_refused():
@@ -2357,6 +2349,58 @@ def test_a_redis_error_is_told_as_our_own_refusal_with_its_type_only():
         assert "Opami Protect: Redis cannot be used (ConnectionError)" in str(e) and SECRET not in text, text[-400:]
     else:
         raise AssertionError("not refused")
+
+
+def refusal(request, monitor=False, hook="apply"):
+    """What the plugin says when it refuses this request, or "" when it lets it through."""
+    g = plugin()
+    g.monitor = monitor
+    req = {"messages": [], "metadata": {}, **request}
+    go = (g.apply_guardrail({"texts": ["salary?"]}, req, "request") if hook == "apply" else
+          g.async_scan_request_attachments(req) if hook == "scan" else g.async_pre_call_deployment_hook(req, None))
+    try:
+        asyncio.run(go)
+    except Exception as e:
+        assert not g.calls
+        return str(e)
+    return ""
+
+
+def test_every_tool_a_request_defines_is_looked_at():
+    search, ids = {"type": "file_search"}, {"type": "function", "vector_store_ids": ["vs_1"]}
+    item = lambda tool: {"type": "additional_tools", "role": "developer", "tools": [tool]}
+    update = {"type": "configuration_update", "tools": {"add": [{"definition": search}]}}
+    for request in ({"tools": [ids]}, {"tools": [{"vector_store_ids": ["vs_1"]}]}, {"input": [item(search)]}, {"input": [item(ids)]},
+                    {"input": [update]}, {"extra_body": {"tools": [search]}}, {"extra_body": {"vector_store_ids": ["vs_1"]}},
+                    {"extra_body": {"input": [item(search)]}}):
+        for hook in ("apply", "scan", "deployment"):
+            assert "vector_store_ids" in refusal(request, hook=hook), (request, hook)
+    for request in ({"tools": [{"type": "function"}]}, {"input": [item({"type": "function"})], "extra_body": {"seed": 1}}):
+        assert refusal(request) == "", request
+
+
+def test_mcp_tools_the_proxy_runs_are_refused_wherever_they_are_defined():
+    import opami_guardrail as m
+
+    async def runs(tools):
+        return any(t["server_url"].startswith("litellm_proxy") for t in tools)
+
+    real, m._proxy_runs = getattr(m, "_proxy_runs", None), runs
+    try:
+        ours = {"type": "mcp", "server_url": "litellm_proxy/mcp/crm"}
+        for request in ({"tools": [ours]}, {"input": [{"type": "additional_tools", "tools": [ours]}]}, {"extra_body": {"tools": [ours]}}):
+            assert "MCP tools" in refusal(request), request
+        assert refusal({"tools": [{"type": "mcp", "server_url": "https://mcp.example.com"}]}) == ""
+        assert refusal({"tools": [ours]}, monitor=True) == ""
+    finally:
+        m._proxy_runs = real
+
+
+def test_a_store_or_tool_set_on_the_model_is_refused_when_litellm_picks_the_model():
+    for settings in ({"vector_store_ids": ["vs_1"]}, {"tools": [{"type": "file_search"}]}):
+        assert "vector_store_ids" in refusal(settings, hook="deployment"), settings
+        assert refusal(settings, hook="deployment", monitor=True) == ""
+    assert refusal({"model": "openai/x"}, hook="deployment") == ""
 
 
 if __name__ == "__main__":

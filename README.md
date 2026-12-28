@@ -23,7 +23,13 @@ The plugin works only where LiteLLM runs guardrails: chat completions, messages,
 - `/v1/responses/compact`
 - vector store search
 
-**`file_search` and `vector_store_ids`:** LiteLLM can search your documents itself and give what it finds to the model without calling any guardrail. In protect mode the plugin refuses such a request.
+**Documents and tools LiteLLM runs itself.** LiteLLM can search your documents and run MCP tools on its own, and give what comes back to the model. In protect mode the plugin refuses a request that has any of these:
+
+- `vector_store_ids`: on the request, on any tool whatever its type, or in the model's settings in `config.yaml`
+- a `file_search` tool, on the request or in the model's settings
+- an MCP tool this proxy runs itself (`"server_url": "litellm_proxy/..."`, or the address of one of its own MCP servers), even when the `mode` has the MCP events
+
+It looks for them in `tools`, in `extra_body`, and in `input` items of type `additional_tools` or `configuration_update`. To use MCP tools, run them from your application and send the results in the next request, or call them through the gateway (see "MCP tool calls").
 
 To switch off most of them, give your applications [virtual keys](https://docs.litellm.ai/docs/proxy/virtual_keys) that name the routes they may call (this needs LiteLLM's database). The master key is not limited by this.
 
@@ -40,7 +46,7 @@ These stop LiteLLM at start, with a line in the log that says which:
 
 - no API key, or a key with a space, a line break or a non-ASCII character
 - a value a setting cannot have, in `config.yaml` or the environment: a word that is not one of its choices, a number that is not above 0, a base URL that is not `http://` or `https://`, a Redis address that cannot be read
-- a `mode` without `pre_call`, because text is masked at `pre_call` only
+- a `mode` without `pre_call`, because text is masked at `pre_call` only. With `mode` set by tag (LiteLLM Enterprise), the `default` and every tag need `pre_call`
 
 Before 0.2.3 LiteLLM skipped the plugin on a missing key or a wrong value and served every request unmasked.
 
@@ -57,7 +63,7 @@ Add this guardrail in `config.yaml`. Adding it over LiteLLM's API or UI is diffe
 - On LiteLLM 1.114.2 and, going by its code, earlier versions, the API answers `200` but never loads the plugin: **requests go to the model unmasked.**
 - On 1.115.1 the API refuses it with `400`, unless `config.yaml` lists it under `custom_guardrail_classes: ["opami_guardrail.OpamiProtect"]`. Then it works as described above.
 
-LiteLLM also skips any guardrail whose own fields it cannot read, before the plugin is called, and logs `Skipping guardrail`. With `mode` set by tag, give it a `default` with `pre_call`: without one, untagged requests are not protected, and the plugin only warns. A guardrail with `default_on: false` runs only for requests that name it.
+LiteLLM also skips any guardrail whose own fields it cannot read, before the plugin is called, and logs `Skipping guardrail`. A guardrail with `default_on: false` runs only for requests that name it.
 
 ## Install
 
