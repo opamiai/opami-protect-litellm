@@ -36,6 +36,10 @@ LiteLLM also does not start now (a guardrail added while it runs refuses every r
 - With a setting it cannot have: an unknown choice, a number that is not above 0, a base URL that is not `http(s)`, a Redis address that cannot be read or has an unencoded `@`. Fix the value the log names (write `@` as `%40`).
 - With a `mode` without `pre_call`, by tag in the `default` or in any tag. Add `pre_call`.
 
+### Known limits
+
+- Real values come back in the arguments of function tool calls, and of custom tool calls when the answer is not streamed. Shell, local shell and apply-patch calls, and streamed custom tool calls, keep the labels, as in 0.2.1: an agent that runs them runs the labels, so a shell command would run with `[PERSON_1]` in it. The history of these calls and their outputs is masked now, so a coding agent can see labels there and write them into its next command or patch.
+
 ## 0.2.2 - 2026-12-28
 
 - **The caller gets their own spelling back.** Before, a label was always restored to the first spelling seen, so a longer name from the system prompt ("Ana Silva") could replace the one the user typed ("Ana"). Now a label is restored to the first spelling that stands in a user message, else to the first one in another text the caller can see (assistant, tool), remembered for the conversation. Names in Chinese, Japanese and Thai running text are found too. Streamed answers and tool call arguments follow the same rule.

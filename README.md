@@ -7,7 +7,7 @@ What it does:
 - **One label per person, company or project for the whole conversation.** `[PERSON_1]` in the first message is the same person in the twentieth, from the first call to the last.
 - **What the conversation already knows is masked the same way everywhere.** A name seen once keeps its label in every later message, even when the detector types it differently that time or misses it.
 - **Short forms follow the full name.** "Marta" takes the label of "Marta Kowalczyk", "Mr Solberg" that of "Henrik Solberg", when exactly one known name matches. If two names match, the short form gets a label of its own.
-- **Answers come back with the real values**, streamed answers included, and so do the arguments of the tool calls your application receives.
+- **Answers come back with the real values**, streamed answers included, and so do the arguments of function tool calls (not of every kind of tool call, see Limits).
 - **Only new text is sent to Opami Protect.** Messages the plugin has already masked are served from its memory, and the model's own answers are never sent. You are billed for new text, with one exception: a request with no text in a user or assistant message, but with a system prompt or tool result beside a document or tool call, has that document or tool call sent, and billed, twice.
 - **Opami keeps no text. It logs request facts: time, size and status.** The table of labels and the masked messages stay in your gateway: in memory, or encrypted in your own Redis. With each new text the plugin sends the conversation's table to the Opami Protect API, which names the labels and returns the updated table. The API keeps no text of it.
 
@@ -329,6 +329,8 @@ Claude Code talks to the gateway over the Anthropic Messages API (`/v1/messages`
 
 ## Limits
 
+- Real values come back in the arguments of function tool calls, and of custom tool calls when the answer is not streamed. Shell, local shell and apply-patch calls, and streamed custom tool calls, keep the labels, as in 0.2.1: an agent that runs them runs the labels, so a shell command would run with `[PERSON_1]` in it.
+- LiteLLM's own log callbacks see labels in requests, but real names in most answers. To keep messages and answers out of them, set `turn_off_message_logging: true` under `litellm_settings` in `config.yaml`.
 - Pronouns and descriptions ("she", "the customs lead") are not linked to a name. Nicknames with no word in common with the name are not linked either.
 - A typo makes a different spelling, so a different label.
 - A person mentioned by a first name that matches exactly one known name takes that name's label, even if it is somebody else. Their full name, when it appears, gets its own label.
