@@ -2222,6 +2222,51 @@ def test_breaker_off_in_the_config_is_off():
     assert OpamiProtect(api_key="opk_test", breaker=True).breaker.on is True
 
 
+def test_a_broken_guardrail_lets_no_block_of_an_mcp_result_through():
+    for monitor in (None, "monitor"):  # a setup that asked for monitor mode and is wrong somewhere else
+        g = from_litellm(lambda: guardrail_as_litellm_makes_it({"mode_of_work": monitor, "on_error": "blok"}))
+        g.should_run_guardrail = lambda data, event_type: True
+        resp = NS(mcp_tool_call_response=[{"type": "text", "text": "hi"}, resource_block("Henrik Solberg"), {"type": "image", "data": "A"}])
+        blocks = asyncio.run(g.async_post_mcp_tool_call_hook({}, resp, None, None)).mcp_tool_call_response
+        assert [_get(b, "type") for b in blocks] == ["text"] * 3 and _get(blocks[0], "text") == "hi"
+        assert "Henrik" not in str(blocks) and "removed" in str(blocks[1])
+        g.should_run_guardrail = lambda data, event_type: False  # not chosen for this call: not its result to change
+        assert asyncio.run(g.async_post_mcp_tool_call_hook({}, NS(mcp_tool_call_response=[resource_block("x")]), None, None)) is None
+
+
+SECRET = "s3cretPW"
+BAD_SECRETS = (("OPAMI_REDIS_URL", {"redis_url": f"redis://user:{SECRET}/ss@host:6379/0"}),
+               ("OPAMI_REDIS_URL", {"redis_url": f"redis://:{SECRET}#x@host"}),
+               ("OPAMI_REDIS_URL", {"redis_url": f"redis://:12/{SECRET}@host"}),
+               ("OPAMI_BASE_URL", {"api_base": f"http://user:{SECRET}/ss@host"}),
+               ("OPAMI_API_KEY", {"api_key": f"opk_{SECRET}\n"}),
+               ("OPAMI_API_KEY", {"api_key": f"opk_{SECRET}é"}),
+               ("OPAMI_DEADLINE", {"deadline_seconds": SECRET}),
+               ("OPAMI_CONVERSATION_TTL", {"conversation_ttl_seconds": SECRET}))
+
+
+def test_no_secret_reaches_the_start_error_its_traceback_or_the_log():
+    import io
+    import logging
+    import traceback
+    for name, bad in BAD_SECRETS:
+        for start in (True, False):
+            said = io.StringIO()
+            handler = logging.StreamHandler(said)
+            logging.getLogger("opami_guardrail").addHandler(handler)
+            try:
+                from_litellm(lambda: (proxy_startup_event if start else guardrail_as_litellm_makes_it)(bad))
+                assert not start, bad
+            except SystemExit as e:
+                said.write("".join(traceback.format_exception(e)))
+                assert e.__cause__ is None and e.__context__ is None
+            finally:
+                logging.getLogger("opami_guardrail").removeHandler(handler)
+            text = said.getvalue()
+            assert name in text and SECRET not in text, (name, text[-300:])
+            assert name != "OPAMI_REDIS_URL" or "%2F" in text
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

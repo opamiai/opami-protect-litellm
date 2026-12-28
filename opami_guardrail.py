@@ -51,6 +51,7 @@ from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -187,6 +188,15 @@ def _set(obj, name, value):
         obj[name] = value
     else:
         setattr(obj, name, value)
+
+
+def _text_block(text):
+    """A text block of an MCP tool result."""
+    try:
+        from mcp.types import TextContent
+        return TextContent(type="text", text=text)
+    except Exception:
+        return {"type": "text", "text": text}
 
 
 def _escaped(values):
@@ -579,6 +589,21 @@ def _setting(kwargs, name, variable, default=None):
     return os.environ.get(variable) or default if value in (None, "") else value
 
 
+def _check_redis_url(url):
+    """An error in our own words for a Redis address that cannot be read: the usual cause is a special
+    character in the password, and the errors of the libraries quote a part of it."""
+    try:
+        parts = urlsplit(url)
+        parts.port  # raises when it is not a number
+        readable = parts.scheme in ("redis", "rediss", "unix") and not (
+            "@" not in parts.netloc and parts.scheme != "unix" and "@" in parts.path + parts.query + parts.fragment)
+    except (ValueError, TypeError, AttributeError):
+        readable = False
+    if not readable:
+        raise ValueError("Opami Protect: OPAMI_REDIS_URL cannot be read. It starts with redis://, rediss:// or unix://, and "
+                         "special characters in the user name and password are percent-encoded (/ is %2F, # is %23, ? is %3F, @ is %40)")
+
+
 def _proxy_is_starting():
     """Whether this is LiteLLM's proxy loading its config before it serves anything."""
     frame = sys._getframe()
@@ -608,19 +633,24 @@ class OpamiProtect(CustomGuardrail):
         # without it. So a setup that is wrong never ends like that inside the proxy.
         self.broken, self.mcp_seen = None, OrderedDict()
         given = dict(kwargs)
+        reason, self._reading = None, "a setting"
         try:
             self._configure(api_key, api_base, kwargs)
         except Exception as e:
             if "guardrail_name" not in given:  # made by your own code, not by LiteLLM from a config: a plain error
                 raise
-            reason = str(e) if str(e).startswith("Opami Protect") else f"Opami Protect: a setting is not valid ({e})"
-            if _proxy_is_starting():
-                message = reason + ". The gateway does not start: without this guardrail, requests would reach the model unmasked."
-                log.critical(message)
-                raise SystemExit(message) from e  # not an Exception: LiteLLM does not catch it
-            # the proxy is serving (a guardrail added or changed while it runs): it must not be stopped, so this
-            # guardrail stays in place and refuses its requests
-            self._refuse_everything(reason, given)
+            # the text of another library's error can hold a part of a password or a key: only its type is said
+            reason = str(e) if str(e).startswith("Opami Protect") else f"Opami Protect: {self._reading} is not valid ({type(e).__name__})"
+        if reason is None:
+            return
+        # outside the `except` block, so that no traceback carries the error that was caught
+        if _proxy_is_starting():
+            message = reason + ". The gateway does not start: without this guardrail, requests would reach the model unmasked."
+            log.critical(message)
+            raise SystemExit(message)  # not an Exception: LiteLLM does not catch it
+        # the proxy is serving (a guardrail added or changed while it runs): it must not be stopped, so this
+        # guardrail stays in place and refuses its requests
+        self._refuse_everything(reason, given)
 
     def _refuse_everything(self, reason, given):
         self.broken, self.monitor, self.attachments = reason, False, "block"
@@ -644,16 +674,25 @@ class OpamiProtect(CustomGuardrail):
 
     def _configure(self, api_key, api_base, kwargs):
         env = os.environ.get
+        self._reading = "OPAMI_API_KEY"
         self.api_key = api_key or env("OPAMI_API_KEY")
         if not self.api_key:
             raise ValueError("Opami Protect: set OPAMI_API_KEY or api_key in the guardrail config")
+        if not re.fullmatch(r"[!-~]+", self.api_key):  # else every call fails, with the key in the error
+            raise ValueError("Opami Protect: OPAMI_API_KEY has a space, a line break or another character a key cannot have")
+        self._reading = "OPAMI_BASE_URL"
         self.api_base = (api_base or env("OPAMI_BASE_URL") or DEFAULT_API_BASE).rstrip("/")
+        httpx.URL(self.api_base)
+        self._reading = "OPAMI_EXCLUDE"
         self.model = kwargs.pop("opami_model", None) or env("OPAMI_MODEL") or DEFAULT_MODEL
         exclude = kwargs.pop("exclude", None) or env("OPAMI_EXCLUDE")
         self.exclude = [x.strip() for x in exclude.split(",") if x.strip()] if isinstance(exclude, str) else exclude
+        self._reading = "OPAMI_CONVERSATION_TTL"
         ttl = float(kwargs.pop("conversation_ttl_seconds", None) or env("OPAMI_CONVERSATION_TTL") or 3600)
         # the longest time the calls to the API of one request may take, all of them together
+        self._reading = "OPAMI_DEADLINE"
         self.deadline = float(kwargs.pop("deadline_seconds", None) or env("OPAMI_DEADLINE") or 30)
+        self._reading = "OPAMI_CONNECT_TIMEOUT"
         self.connect_timeout = float(kwargs.pop("connect_timeout", None) or env("OPAMI_CONNECT_TIMEOUT") or CONNECT_TIMEOUT)
         breaker = str(_setting(kwargs, "breaker", "OPAMI_BREAKER", "on")).lower()
         if breaker not in ("on", "off", "true", "false"):  # YAML reads a bare on and off as true and false
@@ -663,6 +702,7 @@ class OpamiProtect(CustomGuardrail):
         self.health, self.health_at = True, None  # the last answer of the health request, and when it was got
         # what protect mode does when the API cannot be reached (not when it refuses: a bad key, no credit, a
         # payload it will not take). "allow" sends the request to the model unmasked. Server configuration only.
+        self._reading = "OPAMI_ALLOW_MAX_SECONDS"
         self.allow_max = float(kwargs.pop("allow_max_seconds", None) or env("OPAMI_ALLOW_MAX_SECONDS") or 300)
         self.on_error = str(_setting(kwargs, "on_error", "OPAMI_ON_ERROR", "block")).lower()
         if self.on_error not in ("block", "allow"):
@@ -675,10 +715,14 @@ class OpamiProtect(CustomGuardrail):
             raise ValueError("Opami Protect: OPAMI_HIDE_SYSTEM_VALUES must be on or off")
         self.hide_system_values = hide in ("on", "true")
         redis_url = kwargs.pop("redis_url", None) or env("OPAMI_REDIS_URL")
+        self._reading = "OPAMI_REDIS_URL"
+        if redis_url:
+            _check_redis_url(redis_url)
         self.secret = self.api_key.encode()
         self.store = (RedisStore(redis_url, ttl, self.secret, lock_timeout=self.deadline + 30) if redis_url
                       else MemoryStore(ttl))
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=self.connect_timeout))
+        self._reading = "OPAMI_CONCURRENCY"
         # the API runs a few detections per account at a time; one conversation's calls stay in order
         self.in_flight = asyncio.Semaphore(int(env("OPAMI_CONCURRENCY") or 4))
         # files and images are not text: the plugin cannot mask them. "allow" lets them through as they
@@ -703,7 +747,9 @@ class OpamiProtect(CustomGuardrail):
         restore_for = _setting(kwargs, "mcp_restore", "OPAMI_MCP_RESTORE", "all")
         # which MCP tools may receive real values in their arguments: all, none, or exact pairs `server/tool`,
         # a whole server `server/*`, or a tool of any server `*/tool`. No other form.
+        self._reading = "OPAMI_MCP_RESTORE"
         self.mcp_restore = self._parse_restore(restore_for)
+        self._reading = "the guardrail's mode or another of its LiteLLM fields"
         self.mcp_broken = bool(self._missing_for_mcp())
         if self.mcp_broken:
             log.error("Opami Protect: this LiteLLM lacks what MCP coverage needs (%s). Tool results may reach the model unmasked%s.",
@@ -1518,7 +1564,9 @@ class OpamiProtect(CustomGuardrail):
           and goes on as it is with allow.
         Monitor mode leaves the result as it is."""
         blocks = getattr(response_obj, "mcp_tool_call_response", None)
-        if self.broken or self.monitor or not isinstance(blocks, list) or not isinstance(kwargs, dict):
+        if self.broken:  # before anything that reads a setting: the setup stopped somewhere on the way
+            return self._remove_blocks(kwargs, response_obj)
+        if self.monitor or not isinstance(blocks, list) or not isinstance(kwargs, dict):
             return None
         kind = lambda b: str(_get(b, "type"))
         resource_text = lambda b: _get(_get(b, "resource"), "text") if kind(b) == "resource" else None
@@ -1529,11 +1577,7 @@ class OpamiProtect(CustomGuardrail):
         if self.should_run_guardrail(data=kwargs, event_type=event) is not True:
             return None  # this guardrail was not chosen for the call
         notice_text = "[A file or an image in this tool result was removed: Opami Protect is set to refuse them.]"
-        try:
-            from mcp.types import TextContent
-            notice = lambda t: TextContent(type="text", text=t)
-        except Exception:
-            notice = lambda t: {"type": "text", "text": t}
+        notice = _text_block
         tally, out, changed = new_tally(), [], False
         for b in blocks:
             text = resource_text(b)
@@ -1560,6 +1604,22 @@ class OpamiProtect(CustomGuardrail):
         response_obj.mcp_tool_call_response = out
         if tally["refused"]:
             await self._record(kwargs, None, True, False, tally)
+        return response_obj
+
+    def _remove_blocks(self, kwargs, response_obj):
+        """A guardrail that is not set up checks nothing: every block of an MCP result that is not plain text is
+        replaced. The plain text is refused by apply_guardrail."""
+        blocks = getattr(response_obj, "mcp_tool_call_response", None)
+        if not isinstance(blocks, list) or all(str(_get(b, "type")) == "text" for b in blocks):
+            return None
+        try:
+            event = getattr(GuardrailEventHooks, "post_mcp_call", "post_mcp_call")
+            if self.should_run_guardrail(data=kwargs, event_type=event) is not True:
+                return None  # this guardrail was not chosen for the call
+        except Exception:  # it cannot be told: remove
+            pass
+        notice = _text_block("[A part of this tool result was removed: Opami Protect is not set up correctly and could not check it.]")
+        response_obj.mcp_tool_call_response = [b if str(_get(b, "type")) == "text" else notice for b in blocks]
         return response_obj
 
     # -- streams of chat completions and of the Responses API
