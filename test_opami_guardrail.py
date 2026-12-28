@@ -2435,6 +2435,58 @@ def test_a_store_or_tool_set_on_the_model_is_refused_when_litellm_picks_the_mode
     assert refusal({"model": "openai/x"}, hook="deployment") == ""
 
 
+def sent_on(g, request, texts=("Marta Kowalczyk wrote.",)):
+    """The request as the plugin leaves it for the model."""
+    req = {"metadata": {"user_api_key_hash": "k1"}, **request}
+    asyncio.run(g.apply_guardrail({"texts": list(texts)}, req, "request"))
+    return req
+
+
+def test_arguments_of_earlier_tool_calls_on_responses_are_masked_with_the_conversations_labels():
+    items = lambda: [{"role": "user", "content": "Marta Kowalczyk wrote."},
+                     {"type": "function_call", "call_id": "1", "name": "f", "arguments": json.dumps({"to": "Marta Kowalczyk", "cc": ["Henrik Solberg"], "n": 3})},
+                     {"type": "custom_tool_call", "call_id": "2", "name": "g", "input": "mail Henrik Solberg"},
+                     {"type": "mcp_call", "name": "h", "arguments": '{"q": "Henrik Solberg"}', "output": "Henrik Solberg, Lisbon", "error": "no Henrik Solberg"},
+                     {"type": "local_shell_call_output", "output": "Henrik Solberg"}]
+    out = sent_on(plugin(), {"input": items()})["input"]
+    assert json.loads(out[1]["arguments"]) == {"to": "[PERSON_1]", "cc": ["[PERSON_2]"], "n": 3}
+    assert out[2]["input"] == "mail [PERSON_2]" and json.loads(out[3]["arguments"]) == {"q": "[PERSON_2]"}
+    assert out[3]["output"] == "[PERSON_2], Lisbon" and out[3]["error"] == "no [PERSON_2]" and out[4]["output"] == "[PERSON_2]"
+    g = plugin()
+    g.monitor = True
+    assert sent_on(g, {"input": items()})["input"] == items() and g.calls
+
+
+def test_the_conversation_is_still_found_by_its_history_when_it_has_tool_calls():
+    g = plugin()
+    call = {"type": "function_call", "call_id": "1", "name": "f", "arguments": '{"to": "Henrik Solberg"}'}
+    first = [{"role": "user", "content": "Marta Kowalczyk wrote."}]
+    sent_on(g, {"input": [*first, dict(call)]})
+    out = sent_on(g, {"input": [*first, dict(call), {"role": "user", "content": "And?"}]}, ("Marta Kowalczyk wrote.", "And?"))
+    assert out["input"][1]["arguments"] == '{"to": "[PERSON_2]"}'
+    assert [c[0] for c in g.calls] == ["Marta Kowalczyk wrote.", "Henrik Solberg", "And?"]  # nothing is sent twice
+
+
+def test_text_documents_are_masked_also_inside_a_tool_result():
+    doc = lambda: {"type": "document", "title": "Henrik Solberg", "context": "from Henrik Solberg",
+                   "source": {"type": "text", "media_type": "text/plain", "data": "Henrik Solberg earns."}}
+    blocks = {"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": "Henrik Solberg"}]}}
+    plain = {"type": "document", "source": {"type": "content", "content": "Henrik Solberg"}}
+    result = {"type": "search_result", "source": "crm/Henrik Solberg", "title": "Henrik Solberg", "content": [{"type": "text", "text": "Henrik Solberg"}]}
+    messages = [{"role": "user", "content": [doc(), blocks, plain, result, {"type": "tool_result", "tool_use_id": "1", "content": [doc()]}]}]
+    out = sent_on(plugin(), {"messages": messages}, ())["messages"]
+    assert "Henrik" not in json.dumps(out) and json.dumps(out).count("[PERSON_1]") == 11, out
+
+
+def test_a_callers_own_fallbacks_that_carry_messages_are_refused():
+    text = [{"role": "user", "content": "Marta Kowalczyk"}]
+    for request in ({"fallbacks": [{"model": "b", "messages": text}]}, {"context_window_fallbacks": [{"a": [{"model": "b", "input": "x"}]}]},
+                    {"content_policy_fallbacks": [{"model": "b", "messages": text}]}, {"extra_body": {"fallbacks": [{"model": "b", "input": text}]}}):
+        assert "fallbacks" in refusal(request), request
+        assert refusal(request, monitor=True) == ""
+    assert refusal({"fallbacks": ["b", {"model": "c", "temperature": 0}]}) == ""
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

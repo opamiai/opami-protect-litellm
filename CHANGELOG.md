@@ -4,8 +4,9 @@
 
 **Fixes a fail-open. Upgrade.**
 
-- Before, a missing API key or an invalid setting (for example `OPAMI_ON_ERROR=blok` or `OPAMI_MCP_RESTORE=crm`) did not stop the gateway: LiteLLM logged `Skipping guardrail` and started without the plugin, and requests reached the model unmasked. Now LiteLLM does not start. A key with a space, a line break or a non-ASCII character now stops the start too.
-- A `mode` without `pre_call` masked nothing and said nothing. It now stops the start. With `mode` set by tag, the `default` and every tag need `pre_call`.
+- **A wrong setup could leave the gateway running without masking.** This affects 0.2.2 and earlier when the API key is missing or a setting is not valid. LiteLLM now does not start. If you run an older version, upgrade, or send a test request and check that the model receives labels.
+- A `mode` without `pre_call` also masked nothing. It now stops the start. With `mode` set by tag, the `default` and every tag need `pre_call`.
+- Now masked: on `/v1/responses`, the arguments of earlier tool calls sent back as history (also custom, MCP and local shell calls); on `/v1/messages`, text documents and search results, also inside a tool result. Before, they reached the model as typed.
 - LiteLLM searched documents and ran tools on its own, and gave the model what came back unmasked. Such requests are now refused (see below).
 - A number that is not above 0 and a base URL that is not `http(s)` stop the start. A wrong API key or a wrong address still shows at the first request.
 - Redis: an address with an unencoded `@` is refused, and Redis errors name only their type.
@@ -13,11 +14,12 @@
 - While the gateway is running, a guardrail with a wrong setup refuses its requests instead of stopping the gateway.
 - Before, `breaker: off` in `config.yaml` was ignored. Now it counts.
 - README: the routes where LiteLLM calls no guardrail, so text goes out unmasked, and what adding the plugin over LiteLLM's API does.
+- README: a list of what the plugin does not check, and advice to set addresses and the key as environment variables.
 - README: "Nothing is stored at Opami" was too much. Opami keeps no text; it logs request facts: time, size and status.
 
 ### Requests that are refused now
 
-Check before you upgrade. Monitor mode refuses no request.
+Check before you upgrade. Monitor mode does not refuse these.
 
 - `file_search`, also OpenAI's own: we cannot check what it finds. Instead, search in your application and send the text in the request.
 - `vector_store_ids`, on a request, on a tool or in a model's settings. Instead, remove it and send the text you need in the request.
@@ -25,6 +27,7 @@ Check before you upgrade. Monitor mode refuses no request.
 - MCP tools the proxy runs itself, without `post_mcp_call` in `mode`. Instead, add `post_mcp_call` (the tool receives labels, not the real values, as in 0.2.2), or run the tool in your application.
 - The `code_interpreter` tool while `code_interpreter_interception` is on. Instead, turn the interception off, or run the code in your application.
 - LiteLLM skills (not tested, they need a code sandbox). Instead, run the code in your application.
+- Your own `fallbacks` that carry `messages` or `input`. Instead, name the fallback models only, or set fallbacks in the proxy config.
 
 LiteLLM also does not start now (a guardrail added while it runs refuses every request instead):
 

@@ -32,7 +32,9 @@ The plugin works only where LiteLLM runs guardrails: chat completions, messages,
 - the `code_interpreter` tool, when `code_interpreter_interception` is on
 - a LiteLLM skill (`container.skills` with a `litellm_skill_` id, or the `litellm_code_execution` tool). We could not test skills, because they need a code sandbox, so the plugin refuses them
 
-It looks for them in `tools`, in `extra_body`, and in `input` items of type `additional_tools` or `configuration_update`. MCP tools the proxy runs are allowed with `post_mcp_call` in `mode`, which masks their results. Such a tool receives labels (`[PERSON_1]`), not the real values. Real values reach only tools that your own application runs, or calls through the gateway (see "MCP tool calls").
+- your own `fallbacks` (also `context_window_fallbacks` and `content_policy_fallbacks`) that carry `messages` or `input`
+
+It looks for the tools in `tools`, in `extra_body`, and in `input` items of type `additional_tools` or `configuration_update`. MCP tools the proxy runs are allowed with `post_mcp_call` in `mode`, which masks their results. Such a tool receives labels (`[PERSON_1]`), not the real values. Real values reach only tools that your own application runs, or calls through the gateway (see "MCP tool calls").
 
 To switch off most of them, give your applications [virtual keys](https://docs.litellm.ai/docs/proxy/virtual_keys) that name the routes they may call (this needs LiteLLM's database). The master key is not limited by this.
 
@@ -43,13 +45,26 @@ curl http://localhost:4000/key/generate -H "Authorization: Bearer $LITELLM_MASTE
 
 Tested on LiteLLM 1.115.1: such a key gets `403` on `/utils/token_counter`, `:countTokens`, pass-through, moderations, image generation and vector store search. It **still reaches** `/v1/messages/count_tokens`, `/v1/responses/input_tokens` and `/v1/responses/compact`, because they sit under allowed paths, and `disable_token_counter: true` did not stop them either. Block those three in a reverse proxy in front of LiteLLM (not tested by us).
 
+## What the plugin does not check
+
+LiteLLM gives the plugin the text of messages, not every field. These go to the model as typed, so put no personal data there:
+
+- tool descriptions and schemas, and response format schemas
+- `user`, `stop`, `prediction`, a message's `name`, the search location, `suffix` on completions, `documents` on rerank
+- `extra_body` and prompt variables
+- reasoning and thinking blocks, reasoning summaries, `reasoning_content`, `refusal`
+- on chat, the arguments in the old `function_call` field
+- on `/v1/messages`, the query of a `server_tool_use` block
+
+A LiteLLM administrator can switch the plugin off for a key or a team (`disable_global_guardrails`, `opted_out_global_guardrails`). LiteLLM then says nothing, and that traffic is not masked.
+
 ## A wrong setup stops the gateway
 
 These stop LiteLLM at start, with a line in the log that says which:
 
 - no API key, or a key with a space, a line break or a non-ASCII character
 - a value a setting cannot have, in `config.yaml` or the environment: a word that is not one of its choices, a number that is not above 0, a base URL that is not `http://` or `https://`, a Redis address that cannot be read
-- a `mode` without `pre_call`, because text is masked at `pre_call` only. With `mode` set by tag (LiteLLM Enterprise), the `default` and every tag need `pre_call`
+- a `mode` without `pre_call`, because text is masked at `pre_call` only. With `mode` set by tag, the `default` and every tag need `pre_call`; tags need LiteLLM Enterprise, and without a licence every request fails with `500`
 
 Before 0.2.3 LiteLLM skipped the plugin on a missing key or a wrong value and served every request unmasked.
 
@@ -111,7 +126,7 @@ The image needs `httpx` and `cryptography` (LiteLLM already ships both), and `re
 
 ## Options
 
-Set these as environment variables on the gateway.
+Set these as environment variables on the gateway. Do not write `redis_url`, `api_base` or the key into `config.yaml`: LiteLLM shows values from that file to signed-in users in its guardrail list, a password inside an address included.
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -312,8 +327,8 @@ Claude Code talks to the gateway over the Anthropic Messages API (`/v1/messages`
 - A person mentioned by a first name that matches exactly one known name takes that name's label, even if it is somebody else. Their full name, when it appears, gets its own label.
 - The answer uses your caller's own spelling. A label comes back as the first spelling in a user message (ask about "Ana" and you read "Ana", also when the system prompt, an earlier answer or a tool result says "Ana Silva"). Without one, it is the first spelling in another text the caller can see, such as an assistant or tool text. A value that stands only in the system or developer prompt comes back with the first spelling seen. If your users must never see such a value, set `OPAMI_HIDE_SYSTEM_VALUES=on`: its label then stays, in answers and in tool call arguments. So does any label the plugin finds in no text the caller sent. By default an MCP tool call through the gateway gets the real value as before; with the setting on, it gets what an answer would.
 - A text over 18,000 characters is processed in pieces. Names are linked across the pieces by their spelling.
-- **Files and images are not masked.** The plugin works on text. An attached PDF, a picture or a screenshot reaches the model as it is. If that is not acceptable, set `OPAMI_ATTACHMENTS=block`: requests that carry a file or an image are then refused, an image alone included. Text pasted into a message is always masked.
-- Numbers inside tool-call arguments are not masked. Text values are.
+- **Files and images are not masked.** The plugin works on text. An attached PDF, a picture or a screenshot reaches the model as it is. If that is not acceptable, set `OPAMI_ATTACHMENTS=block`: requests that carry a file or an image are then refused, an image alone included. Text in a message is masked, and so is a text document or a search result on `/v1/messages`. See "What the plugin does not check".
+- Numbers inside tool-call arguments are not masked. Text values are, except in chat's old `function_call` field.
 - The Opami Protect API runs 4 detections per account at a time. The plugin waits its turn beyond that (`OPAMI_CONCURRENCY`, default 4), so many conversations starting at the same moment queue up.
 - Strings of 1 or 2 characters inside tool-call arguments are not sent to the API, so they are not masked. Longer strings and the keys of the arguments are masked. Arguments that are not valid JSON are masked as one text.
 - LiteLLM's setting `skip_system_message_in_guardrail`, when you switch it on, keeps the system prompt away from every guardrail: it then reaches the model unmasked.
