@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.3 - 2026-12-28
+## 0.2.3 - 2026-12-29
 
 **Fixes a fail-open. Upgrade.**
 
