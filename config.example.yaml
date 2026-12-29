@@ -10,7 +10,8 @@ guardrails:
       guardrail: opami_guardrail.OpamiProtect
       # pre_call and post_call cover model calls: mask the request, restore the answer.
       # pre_mcp_call and post_mcp_call cover MCP tool calls through the LiteLLM gateway: restore the
-      # arguments before the tool, mask the result before the model. Leave them out if you use no MCP servers.
+      # arguments before a tool your application calls, mask the result before the model. Tools the proxy runs itself
+      # receive labels, and need post_mcp_call. Leave them out if you use no MCP servers.
       mode: [pre_call, post_call, pre_mcp_call, post_mcp_call]
       api_key: os.environ/OPAMI_API_KEY
       default_on: true
@@ -22,4 +23,4 @@ guardrails:
 # The answer uses the caller's own spelling of a name. A value that stands only in the system or developer
 # prompt is put back too. To leave its label in the answer instead, start LiteLLM with
 #   OPAMI_HIDE_SYSTEM_VALUES=on
-# MCP tool calls get the real value by default; with the setting on they follow the same rule as answers.
+# MCP tool calls your application sends through the gateway get the real value by default; with the setting on they follow the same rule as answers.

@@ -7,11 +7,88 @@ What it does:
 - **One label per person, company or project for the whole conversation.** `[PERSON_1]` in the first message is the same person in the twentieth, from the first call to the last.
 - **What the conversation already knows is masked the same way everywhere.** A name seen once keeps its label in every later message, even when the detector types it differently that time or misses it.
 - **Short forms follow the full name.** "Marta" takes the label of "Marta Kowalczyk", "Mr Solberg" that of "Henrik Solberg", when exactly one known name matches. If two names match, the short form gets a label of its own.
-- **Answers come back with the real values**, streamed answers included, and tool-call arguments too.
-- **Only new text is sent to Opami Protect.** Messages the plugin has already masked are served from its memory, and the model's own answers are never sent. You are billed for new text only.
-- **Nothing is stored at Opami.** The table of labels and the masked messages stay in your gateway: in memory, or encrypted in your own Redis. With each new text the plugin sends the conversation's table to the Opami Protect API, which names the labels and returns the updated table. The API keeps none of it.
+- **Answers come back with the real values**, streamed answers included, and so do the arguments of function tool calls (not of every kind of tool call, see Limits).
+- **Only new text is sent to Opami Protect.** Messages the plugin has already masked are served from its memory, and the model's own answers are never sent. You are billed for new text, with one exception: a request with no text in a user or assistant message, but with a system prompt or tool result beside a document or tool call, has that document or tool call sent, and billed, twice.
+- **Opami keeps no text. It logs request facts: time, size and status.** The table of labels and the masked messages stay in your gateway: in memory, or encrypted in your own Redis. With each new text the plugin sends the conversation's table to the Opami Protect API, which names the labels and returns the updated table. The API keeps no text of it.
 
 It does not catch everything, and we show how much on [OpamiBench](https://bench.opami.ai/opamibench/). Labels are pseudonymisation, not anonymity: what the detector misses stays in the text, and the rest of the text can still identify a person.
+
+## Routes that send your text unmasked
+
+The plugin works only where LiteLLM runs guardrails: chat completions, messages, responses, completions and the other routes it guards. **On these routes LiteLLM never calls it, and your text goes to the provider as typed:**
+
+- token counting: `/v1/messages/count_tokens`, `:countTokens`, `/utils/token_counter?call_endpoint=true`, `/v1/responses/input_tokens`. Coding tools may call these on their own.
+- pass-through: `/anthropic/*`, `/openai/*` and the other provider pass-through routes
+- `/v1/moderations` and image generation
+- `/v1/responses/compact`
+- vector store search
+
+**Documents and tools LiteLLM runs itself.** LiteLLM can search your documents and run MCP tools on its own, and give what comes back to the model. In protect mode the plugin refuses a request that has any of these:
+
+- `vector_store_ids`: on the request, on any tool whatever its type, or in the model's settings in `config.yaml`
+- a `file_search` tool, on the request or in the model's settings, also one the provider runs itself: we cannot check what it finds
+- an MCP tool this proxy runs itself (`"server_url": "litellm_proxy/..."`, or the address of one of its own MCP servers) while `post_mcp_call` is not in the `mode`
+- web search, when `websearch_interception` is on (also `web_search_options`)
+- the `code_interpreter` tool, when `code_interpreter_interception` is on
+- a LiteLLM skill (`container.skills` with a `litellm_skill_` id, or the `litellm_code_execution` tool). We could not test skills, because they need a code sandbox, so the plugin refuses them
+
+- your own `fallbacks` (also `context_window_fallbacks` and `content_policy_fallbacks`) that hold anything but model names
+
+It looks for the tools in `tools`, in `extra_body`, and in `input` items of type `additional_tools` or `configuration_update`. MCP tools the proxy runs are allowed with `post_mcp_call` in `mode`, which masks their results. Such a tool receives labels (`[PERSON_1]`), not the real values. Real values reach only tools that your own application runs, or calls through the gateway (see "MCP tool calls").
+
+To switch off most of them, give your applications [virtual keys](https://docs.litellm.ai/docs/proxy/virtual_keys) that name the routes they may call (this needs LiteLLM's database). The master key is not limited by this.
+
+```shell
+curl http://localhost:4000/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" \
+  -d '{"allowed_routes": ["/v1/chat/completions", "/v1/messages", "/v1/responses"]}'
+```
+
+Tested on LiteLLM 1.115.1: such a key gets `403` on `/utils/token_counter`, `:countTokens`, pass-through, moderations, image generation and vector store search. It **still reaches** `/v1/messages/count_tokens`, `/v1/responses/input_tokens` and `/v1/responses/compact`, because they sit under allowed paths, and `disable_token_counter: true` did not stop them either. Block those three in a reverse proxy in front of LiteLLM (not tested by us).
+
+## What the plugin does not check
+
+**This list names what we know of, and is not complete.** LiteLLM gives the plugin the text of messages, not every field. These go to the model as typed, so put no personal data there:
+
+- tool descriptions and schemas, and response format schemas
+- `user`, `stop`, `prediction`, a message's `name`, the search location, `suffix` on completions, `documents` on rerank
+- `extra_body` and prompt variables
+- reasoning and thinking blocks, reasoning summaries, `reasoning_content`, `refusal`
+- on chat, the arguments in the old `function_call` field
+- on `/v1/messages`, the query of a `server_tool_use` block
+- on `/v1/messages`, what the provider's own tools send and return (code execution, web search and fetch, `compaction`)
+- citations and annotation titles, and tool definitions in the `input` of `/v1/responses`
+- field names in tool items (their values are masked), and the name of an attached file
+
+This list names what we know of. It is not complete: a field or item type that is not text of a message or a result of your own tools may go to the model as typed.
+
+On `/v1/responses`, the tool calls and tool outputs sent back as history are masked, of every type: all their text except types, ids, names, statuses and file or image contents.
+
+A LiteLLM administrator can switch the plugin off for a key or a team (`disable_global_guardrails`, `opted_out_global_guardrails`). LiteLLM then says nothing, and that traffic is not masked.
+
+## A wrong setup stops the gateway
+
+These stop LiteLLM at start, with a line in the log that says which:
+
+- no API key, or a key with a space, a line break or a non-ASCII character
+- a value a setting cannot have, in `config.yaml` or the environment: a word that is not one of its choices, a number that is not above 0, a base URL that is not `http://` or `https://`, a Redis address that cannot be read
+- a `mode` without `pre_call`, because text is masked at `pre_call` only. With `mode` set by tag, the `default` and every tag need `pre_call`; tags need LiteLLM Enterprise, and without a licence every request fails with `500`
+
+Before 0.2.3 LiteLLM skipped the plugin on a missing key or a wrong value and served every request unmasked.
+
+**These show only at the first request:** a wrong API key, a wrong address that looks right, a Redis that cannot be reached. The requests are refused. One exception: with `OPAMI_ON_ERROR=allow` a wrong API address counts as Opami being unreachable, and requests go to the model unmasked.
+
+**These are not noticed:** a misspelled setting name is ignored. So send a test request after a change.
+
+With two or more uvicorn workers the gateway that stops this way ends with **exit code 0**. Use the restart rule `always` (not `on-failure`), or watch the health route.
+
+While the gateway is running it is never stopped. A guardrail added or changed over LiteLLM's API with a wrong setup stays in place and **refuses every request it is asked about**, until it is fixed or deleted.
+
+Add this guardrail in `config.yaml`. Adding it over LiteLLM's API or UI is different:
+
+- On LiteLLM 1.114.2 and, going by its code, earlier versions, the API answers `200` but never loads the plugin: **requests go to the model unmasked.**
+- On 1.115.1 the API refuses it with `400`, unless `config.yaml` lists it under `custom_guardrail_classes: ["opami_guardrail.OpamiProtect"]`. Then it works as described above.
+
+LiteLLM also skips any guardrail whose own fields it cannot read, before the plugin is called, and logs `Skipping guardrail`. A guardrail with `default_on: false` runs only for requests that name it.
 
 ## Install
 
@@ -56,7 +133,7 @@ The image needs `httpx` and `cryptography` (LiteLLM already ships both), and `re
 
 ## Options
 
-Set these as environment variables on the gateway.
+Set these as environment variables on the gateway. Do not write `redis_url`, `api_base` or the key into `config.yaml`: LiteLLM shows values from that file to signed-in users in its guardrail list, a password inside an address included.
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -72,7 +149,7 @@ Set these as environment variables on the gateway.
 | `OPAMI_BREAKER` | `on` | `on` stops calling the API for 30 seconds after 5 requests in a row could not reach it, then lets one request through to test it. `off` always tries. |
 | `OPAMI_ALLOW_MAX_SECONDS` | `300` | With `OPAMI_ON_ERROR=allow`: after the breaker has been open this long, requests are refused again until the API answers. |
 | `OPAMI_HIDE_SYSTEM_VALUES` | `off` | `on` keeps the label for a value that stands only in the system or developer prompt, instead of putting the value into the answer. See Limits. |
-| `OPAMI_MCP_RESTORE` | `all` | Which MCP tools may receive real values in their arguments: `all`, `none`, or a comma list of `server/tool`, `server/*` and `*/tool`. See "MCP tool calls". |
+| `OPAMI_MCP_RESTORE` | `all` | Which MCP tools your application calls through the gateway may receive real values in their arguments: `all`, `none`, or a comma list of `server/tool`, `server/*` and `*/tool`. See "MCP tool calls". |
 | `OPAMI_ON_ERROR` | `block` | What protect mode does when Opami cannot be reached. `block` refuses the request. `allow` sends it to the model **unmasked**. See "If Opami is unreachable". |
 | `OPAMI_MODE` | `protect` | `protect` masks and restores. `monitor` detects and counts, and sends the original text on. See "See what leaves first". |
 | `OPAMI_MONITOR_ON_ERROR` | `allow` | Monitor mode only: what to do when Opami Protect fails. `allow` lets the request through, `block` refuses it. |
@@ -149,11 +226,13 @@ What masking would have changed
 
 ## MCP tool calls
 
+**Tools the proxy runs itself** (`server_url: litellm_proxy/...` in a model request) receive labels (`[PERSON_1]`), not the real values. 0.2.2 did the same. Their results are masked with `post_mcp_call`. What follows about real values is about MCP calls your own application sends through the gateway.
+
 **Read this first.** Restoring the arguments of a tool call means **the tool receives real personal data**. The model writes the arguments with labels (`[PERSON_1]`), and the plugin puts the real values back before the tool runs. A model that has been manipulated by text in a document, a web page or a tool result can ask for a tool to be called with labels, and the plugin will then hand the real values to that tool. Limit restoring to tools you trust and could give that data to anyway. `OPAMI_MCP_RESTORE` is the server-side control:
 
 | `OPAMI_MCP_RESTORE` | What it does |
 |---|---|
-| `all` (default) | Every MCP tool may receive real values in its arguments. |
+| `all` (default) | Every MCP tool your application calls may receive real values in its arguments. |
 | `none` | No tool does: labels stay in the arguments as they are. Results are still masked. |
 | `crm/lookup_customer,wiki/*,*/search` | Only what is listed. `server/tool` is one tool of one server, `server/*` is a whole server, `*/tool` is a tool of that name on any server. No other form is accepted, and a bad entry stops the gateway at start. |
 
@@ -182,7 +261,7 @@ guardrails:
 - **Checked** through the proxy's REST route for tool calls (`/mcp-rest/tools/call`), with `litellm_session_id` in the body, on the four LiteLLM versions below. The `/mcp` transport runs the same LiteLLM hooks; we did not run the session id through it.
 - **LiteLLM versions:** all four tested versions run `pre_mcp_call` and `post_mcp_call` guardrails. On a LiteLLM that does not, the plugin logs a warning at start and MCP traffic is not covered.
 - **Text resources in a result:** LiteLLM gives a guardrail only the plain text blocks, so the text of an embedded resource is masked through the hook LiteLLM calls with the whole result, as any result text is. If that fails (the API is down, say) the block is replaced by a short text: it never goes on unmasked. Links to resources (the tool names a URI only) carry no text to mask.
-- **Images, audio, files and binary resources in a result:** LiteLLM gives a guardrail only the text of a result. With `OPAMI_ATTACHMENTS=block` the plugin replaces such a block with a short text (through the hook LiteLLM calls with the result's content); with `allow` it goes on. The descriptions and schemas of MCP tools are passed as they are. Strings of 1 or 2 characters in a result are not masked. A result whose structured content has a key or a number that a masking rule matches is refused by LiteLLM. `during_mcp_call` is not used.
+- **Images, audio, files and binary resources in a result:** LiteLLM gives a guardrail only the text of a result. With `OPAMI_ATTACHMENTS=block` the plugin replaces such a block with a short text (through the hook LiteLLM calls with the result's content); with `allow` it goes on. The descriptions and schemas of MCP tools are passed as they are. Strings of 1 or 2 plain Latin letters or digits in a result are not masked. A result whose structured content has a key or a number that a masking rule matches is refused by LiteLLM. `during_mcp_call` is not used.
 
 ## Conversations
 
@@ -250,15 +329,17 @@ Claude Code talks to the gateway over the Anthropic Messages API (`/v1/messages`
 
 ## Limits
 
+- Real values come back in the arguments of function tool calls, and of custom tool calls when the answer is not streamed. Shell, local shell and apply-patch calls, and streamed custom tool calls, keep the labels, as in 0.2.1: an agent that runs them runs the labels, so a shell command would run with `[PERSON_1]` in it.
+- LiteLLM's own log callbacks see labels in requests, but real names in most answers. To keep messages and answers out of them, set `turn_off_message_logging: true` under `litellm_settings` in `config.yaml`.
 - Pronouns and descriptions ("she", "the customs lead") are not linked to a name. Nicknames with no word in common with the name are not linked either.
 - A typo makes a different spelling, so a different label.
 - A person mentioned by a first name that matches exactly one known name takes that name's label, even if it is somebody else. Their full name, when it appears, gets its own label.
 - The answer uses your caller's own spelling. A label comes back as the first spelling in a user message (ask about "Ana" and you read "Ana", also when the system prompt, an earlier answer or a tool result says "Ana Silva"). Without one, it is the first spelling in another text the caller can see, such as an assistant or tool text. A value that stands only in the system or developer prompt comes back with the first spelling seen. If your users must never see such a value, set `OPAMI_HIDE_SYSTEM_VALUES=on`: its label then stays, in answers and in tool call arguments. So does any label the plugin finds in no text the caller sent. By default an MCP tool call through the gateway gets the real value as before; with the setting on, it gets what an answer would.
 - A text over 18,000 characters is processed in pieces. Names are linked across the pieces by their spelling.
-- **Files and images are not masked.** The plugin works on text. An attached PDF, a picture or a screenshot reaches the model as it is. If that is not acceptable, set `OPAMI_ATTACHMENTS=block`: requests that carry a file or an image are then refused, an image alone included. Text pasted into a message is always masked.
-- Numbers inside tool-call arguments are not masked. Text values are.
+- **Files and images are not masked.** The plugin works on text. An attached PDF, a picture or a screenshot reaches the model as it is. If that is not acceptable, set `OPAMI_ATTACHMENTS=block`: requests that carry a file or an image are then refused, an image alone included. Text in a message is masked, and so is a text document or a search result on `/v1/messages`. See "What the plugin does not check".
+- Numbers inside tool-call arguments are not masked. Text values are, except in chat's old `function_call` field.
 - The Opami Protect API runs 4 detections per account at a time. The plugin waits its turn beyond that (`OPAMI_CONCURRENCY`, default 4), so many conversations starting at the same moment queue up.
-- Strings of 1 or 2 characters inside tool-call arguments are not sent to the API, so they are not masked. Longer strings and the keys of the arguments are masked. Arguments that are not valid JSON are masked as one text.
+- Strings of 1 or 2 plain Latin letters or digits inside tool-call arguments are not sent to the API, so they are not masked. Longer strings and the keys of the arguments are masked. Arguments that are not valid JSON are masked as one text.
 - LiteLLM's setting `skip_system_message_in_guardrail`, when you switch it on, keeps the system prompt away from every guardrail: it then reaches the model unmasked.
 - A first name that matches one full name inside a conversation takes that name's label, also for a different person with the same first name.
 - When a conversation without a session id is edited and resent, the part that matches an earlier call continues that call's labels and the rest starts a copy: the two branches never share labels added after the split. The copy is cut back to what the plugin knew at that call, which is exact when the label table only grows.

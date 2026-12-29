@@ -9,7 +9,7 @@ What it does, per conversation:
   conversation's label table; the API names the labels and returns the updated table.
 
 The label table and the cache of masked messages stay in this gateway: in memory, or in your Redis
-(encrypted) when OPAMI_REDIS_URL is set. The Opami Protect API stores nothing.
+(encrypted) when OPAMI_REDIS_URL is set. The Opami Protect API keeps no text; it logs request facts.
 
 Config (litellm config.yaml):
 
@@ -32,7 +32,7 @@ OPAMI_MONITOR_ON_ERROR (allow, the default, or block: what monitor mode does whe
 OPAMI_ATTACHMENTS (allow or block: what to do with files and images, which cannot be masked),
 OPAMI_HIDE_SYSTEM_VALUES (on or off, default off: a value that stands only in the system or developer prompt stays a label).
 """
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 import argparse
 import asyncio
@@ -40,6 +40,7 @@ import contextvars
 import copy
 import hashlib
 import hmac
+import importlib
 import json
 import logging
 import os
@@ -51,6 +52,7 @@ from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -178,6 +180,107 @@ def _has_attachment(request_data):
                for m in (request_data.get(key) if isinstance(request_data.get(key), list) else []) if isinstance(m, dict))
 
 
+# Responses input items left as they are: messages (LiteLLM reads their text), signed or encrypted reasoning,
+# references and tool definitions. Every other item is a tool call, a tool output or a type we do not know.
+_DATA_URL_RX = re.compile(r"data:(image|audio|video|application)/[\w.+-]+(;[\w.+=-]+)*;base64,[A-Za-z0-9+/=_-]{32,}\Z")
+_ID_RX = re.compile(r"[a-z]+(_[a-z]+)*[_-][A-Za-z0-9]{8,}\Z")
+_WORD_RX = re.compile(r"[a-z][a-z0-9_]{1,40}\Z")
+_FREE = ("arguments", "attributes", "error", "env", "input")
+_FILE_PARTS = ("input_image", "input_file", "computer_screenshot", "image")
+_LEFT_ITEMS = ("message", "reasoning", "compaction", "item_reference", "additional_tools", "configuration_update", "mcp_list_tools")
+# Never masked, at the top of such an item: what the protocol matches on
+_ITEM_KEYS = ("call_id", "name", "status", "role", "server_label", "approval_request_id", "container_id")
+# Never masked, at any depth: kinds, ids, signed or binary content and tool definitions
+_OPAQUE_KEYS = ("type", "id", "encrypted_content", "signature", "tools", "image_url", "file_id", "file_data", "file_url", "detail")
+
+
+def _unread(request_data):
+    """Text the model gets that LiteLLM may hand to no guardrail, as (holder, key, is_arguments): text documents and
+    search results, and every string of a tool call or tool output in a history."""
+    found = []
+
+    def add(holder, key, arguments=False):
+        value = holder.get(key) if isinstance(holder, dict) else holder[key]
+        if isinstance(value, str) and (len(value) > 2 or not value.isascii()) and not _DATA_URL_RX.match(value):
+            found.append((holder, key, arguments))
+
+    def every(holder, keep=None, free=False):
+        top, part = keep is not None, isinstance(holder, dict) and holder.get("type") in _FILE_PARTS
+        for key, value in holder.items() if isinstance(holder, dict) else enumerate(holder):
+            if top and (key in keep or key in _OPAQUE_KEYS):
+                continue
+            if not top and not free and isinstance(value, str) and (
+                    part and key in _OPAQUE_KEYS or key == "type" and _WORD_RX.match(value)
+                    or key in ("id", "file_id", "container_id") and _ID_RX.match(value)):
+                continue
+            if isinstance(value, (dict, list)):
+                every(value, free=free or key in _FREE)
+            else:
+                add(holder, key, key == "arguments")
+
+    def blocks(content, depth=0, inside=False):
+        for block in content if isinstance(content, list) and depth < 12 else []:
+            if not isinstance(block, dict):
+                continue
+            kind, source = block.get("type"), block.get("source")
+            if kind == "text" and inside:  # LiteLLM reads the other text blocks
+                add(block, "text")
+            elif kind == "tool_result":
+                blocks(block.get("content"), depth + 1)
+            elif kind in ("document", "search_result"):
+                add(block, "title")
+                add(block, "context")
+                if kind == "search_result":
+                    add(block, "source")
+                    blocks(block.get("content"), depth + 1, True)
+                elif isinstance(source, dict) and source.get("type") == "text":
+                    add(source, "data")
+                elif isinstance(source, dict) and source.get("type") == "content":
+                    add(source, "content")
+                    blocks(source.get("content"), depth + 1, True)
+
+    for name in ("messages", "input"):
+        items = request_data.get(name)
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if name == "input" and kind not in _LEFT_ITEMS and not (kind is None and "role" in item):
+                # an image a tool made is its `result`
+                every(item, _ITEM_KEYS + (("result",) if kind == "image_generation_call" else ()))
+                continue
+            blocks(item.get("content"))
+            calls = item.get("tool_calls")
+            for call in calls if isinstance(calls, list) else []:  # LiteLLM reads function calls only
+                if isinstance(call, dict) and (isinstance(call.get("custom"), dict) or call.get("type") not in (None, "function")):
+                    every(call["custom"] if isinstance(call.get("custom"), dict) else call, _ITEM_KEYS)
+    return found
+
+
+def _names_only(fallbacks):
+    """Whether a request's own fallbacks name models and nothing else."""
+    return fallbacks is None or isinstance(fallbacks, list) and all(
+        isinstance(f, str) or isinstance(f, dict) and list(f) == ["model"] and isinstance(f["model"], str) for f in fallbacks)
+
+
+def _has_message_text(request_data):
+    """Whether LiteLLM surely finds text in this request, and so calls apply_guardrail. When not sure: no."""
+    def text(content):
+        if isinstance(content, str):
+            return bool(content)
+        return isinstance(content, list) and any(_get(p, "type") in ("text", "input_text", "output_text") and _get(p, "text")
+                                                 for p in content)
+
+    if (request_data.get("messages") is None) == (request_data.get("input") is None):
+        return False
+    if isinstance(request_data.get("input"), str):
+        return bool(request_data["input"])
+    items = [i for name in ("messages", "input") if isinstance(request_data.get(name), list)
+             for i in request_data[name] if isinstance(i, dict)]
+    return any(i.get("role") in ("user", "assistant") and text(i.get("content"))
+               or i.get("type") == "function_call_output" and text(i.get("output")) for i in items)
+
+
 def _get(obj, name, default=None):
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
@@ -187,6 +290,15 @@ def _set(obj, name, value):
         obj[name] = value
     else:
         setattr(obj, name, value)
+
+
+def _text_block(text):
+    """A text block of an MCP tool result."""
+    try:
+        from mcp.types import TextContent
+        return TextContent(type="text", text=text)
+    except Exception:
+        return {"type": "text", "text": text}
 
 
 def _escaped(values):
@@ -407,21 +519,29 @@ class RedisStore:
     Everything is encrypted with a key derived from the Opami API key; Redis sees no name, no value and
     no text. `lock_timeout` must be longer than the longest time one request holds a lock."""
 
-    def __init__(self, url, ttl, secret, lock_timeout=130, client=None):
+    def __init__(self, url, ttl, secret, lock_timeout=130, client=None, refuse=None):
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
         if client is None:
             import redis.asyncio as redis
             client = redis.from_url(url)
         self.r = client
+        self.error = refuse or (lambda reason: RuntimeError(f"Opami Protect: {reason}"))
         self.ttl = int(ttl)
         self.lock_timeout = lock_timeout
         self.f = _Sealer(AESGCM(hashlib.sha256(b"opami-litellm-cache:" + secret).digest()))
         self.mac = hashlib.sha256(b"opami-litellm-stats:" + secret).digest()
 
+    async def _call(self, command):
+        """What Redis or its library says can quote the address, password included: only the error's type goes on."""
+        try:
+            return await command
+        except Exception as e:
+            raise self.error(f"Redis cannot be used ({type(e).__name__})") from None
+
     @asynccontextmanager
     async def lock(self, conv):
         lock = self.r.lock(f"opami:{conv}:lock", timeout=self.lock_timeout, blocking_timeout=self.lock_timeout)
-        if not await lock.acquire():
+        if not await self._call(lock.acquire()):
             raise LockTimeout(conv)
         try:
             yield
@@ -432,11 +552,11 @@ class RedisStore:
                 log.warning("Opami Protect: a Redis lock was lost before release (%s)", type(e).__name__)
 
     async def load(self, conv):
-        raw = await self.r.getex(f"opami:{conv}:s", ex=self.ttl)
+        raw = await self._call(self.r.getex(f"opami:{conv}:s", ex=self.ttl))
         return json.loads(self.f.decrypt(raw)) if raw else None
 
     async def save(self, conv, state):
-        await self.r.set(f"opami:{conv}:s", self.f.encrypt(json.dumps(state).encode()), ex=self.ttl)
+        await self._call(self.r.set(f"opami:{conv}:s", self.f.encrypt(json.dumps(state).encode()), ex=self.ttl))
 
     async def stats_add(self, day, inc):
         """One hash per day, each number its own field, added with HINCRBY: no read, no lock, and the workers of a
@@ -460,8 +580,8 @@ class RedisStore:
     async def stats_read(self, days):
         out = {}
         for day in days:
-            names = await self.r.hgetall(f"opami:statsrows:{day}")
-            counts = await self.r.hgetall(f"opami:stats:{day}")
+            names = await self._call(self.r.hgetall(f"opami:statsrows:{day}"))
+            counts = await self._call(self.r.hgetall(f"opami:stats:{day}"))
             rows = {}
             for fp, sealed in names.items():
                 rows[(fp.decode() if isinstance(fp, bytes) else fp)] = [self.f.decrypt(sealed).decode(), new_tally()]
@@ -572,6 +692,141 @@ class _Breaker:
             self.opened, self.probe_at, self.probe_id = time.monotonic(), None, None
 
 
+def _setting(kwargs, name, variable, default=None):
+    """A setting: what config.yaml says, else the environment, else the default. Not `or`: YAML reads a bare
+    off as False, which must stay what was said and not fall through to the environment."""
+    value = kwargs.pop(name, None)
+    return os.environ.get(variable) or default if value in (None, "") else value
+
+
+def _check_redis_url(url):
+    """An error in our own words for a Redis address that cannot be read: the usual cause is a special
+    character in the password, and the errors of the libraries quote a part of it."""
+    try:
+        parts = urlsplit(url)
+        parts.port  # raises when it is not a number
+        readable = parts.scheme in ("redis", "rediss", "unix") and (parts.scheme == "unix" or (
+            parts.netloc.count("@") < 2 and "@" not in parts.path + parts.query + parts.fragment))
+    except (ValueError, TypeError, AttributeError):
+        readable = False
+    if not readable:
+        raise ValueError("Opami Protect: OPAMI_REDIS_URL cannot be read. It starts with redis://, rediss:// or unix://, and "
+                         "special characters in the user name and password are percent-encoded (/ is %2F, # is %23, ? is %3F, @ is %40)")
+
+
+def _modes(value):
+    """The events a `mode` names: a word, a list, or one of those per tag."""
+    values = value if isinstance(value, list) else [value]
+    return {str(getattr(v, "value", v)) for v in values if v is not None}
+
+
+def _check_mode(mode):
+    """Text is masked at pre_call and nowhere else, so a `mode` without it masks nothing and says nothing.
+    None: made by your own code with no mode, which is every event."""
+    if mode is None:
+        return
+    tags = _get(mode, "tags")
+    places = [("", mode)] if tags is None else [(" in the default", _get(mode, "default")),
+                                                 *((f" in the tag {tag!r}", value) for tag, value in tags.items())]
+    for place, value in places:
+        if "pre_call" not in _modes(value):
+            raise ValueError(f"Opami Protect: `mode` has no pre_call{place}, so nothing would be masked there. Use mode: "
+                             "[pre_call, post_call], with pre_mcp_call and post_mcp_call for MCP tools")
+
+
+def _request_parts(request_data):
+    """The request, and its `extra_body`, which LiteLLM sends to the model too."""
+    extra = request_data.get("extra_body")
+    return [request_data, extra] if isinstance(extra, dict) else [request_data]
+
+
+def _offered_tools(request_data):
+    """Every tool a request defines: in `tools`, and in the `input` items that add or replace tools."""
+    found = []
+    for part in _request_parts(request_data):
+        found.append(part.get("tools"))
+        items = part.get("input")
+        for item in items if isinstance(items, list) else []:
+            if _get(item, "type") == "additional_tools":
+                found.append(_get(item, "tools"))
+            elif _get(item, "type") == "configuration_update":
+                for key in ("add", "replace"):
+                    entries = _get(_get(item, "tools"), key)
+                    found.append([_get(e, "definition") for e in entries] if isinstance(entries, list) else None)
+    return [tool for tools in found if isinstance(tools, list) for tool in tools]
+
+
+async def _proxy_runs(mcp_tools):
+    """Whether LiteLLM itself would call one of these MCP tools and give the model its result."""
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+    return any(await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(mcp_tools))
+
+
+def _intercepts(module, name):
+    """Whether this LiteLLM is set to run a kind of tool itself, through one of its interception callbacks."""
+    try:
+        logger = getattr(importlib.import_module(f"litellm.integrations.{module}.handler"), name)
+    except (ImportError, AttributeError):
+        return False
+    import litellm
+    return litellm.logging_callback_manager.callback_is_active(logger)
+
+
+def _is_web_search(tool):
+    from litellm.integrations.websearch_interception import tools as ws
+    return isinstance(tool, dict) and (ws.is_web_search_tool(tool) or ws.is_web_search_tool_responses(tool))
+
+
+def _run_by_the_proxy(request_data, tools):
+    """What LiteLLM itself would run for this request, giving the model a result no guardrail sees, or None."""
+    parts = _request_parts(request_data)
+    asked = any(part.get("web_search_options") is not None for part in parts)
+    if (asked or tools) and _intercepts("websearch_interception", "WebSearchInterceptionLogger") and (
+            asked or any(map(_is_web_search, tools))):
+        return "web search"
+    if any(_get(t, "type") == "code_interpreter" for t in tools) and _intercepts(
+            "code_interpreter_interception", "CodeInterpreterInterceptionLogger"):
+        return "the code_interpreter tool"
+    # LiteLLM's skills run code in a sandbox of their own
+    skills = [s for part in parts for s in (_get(part.get("container"), "skills") or [])]
+    if any(_get(_get(t, "function") or t, "name") == "litellm_code_execution" for t in tools) or any(
+            str(_get(s, "skill_id")).startswith("litellm_skill_") for s in skills):
+        return "a LiteLLM skill"
+    return None
+
+
+async def _unchecked_tools(request_data, mcp_results_checked):
+    """Why this request would give the model text no guardrail saw, or None."""
+    if not all(_names_only(part.get(name)) for part in _request_parts(request_data)
+           for name in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")):
+        return "the request has its own fallbacks with more than model names, and their text would go to that model unmasked"
+    tools = _offered_tools(request_data)
+    if any(part.get("vector_store_ids") for part in _request_parts(request_data) + tools if isinstance(part, dict)) or any(
+            _get(t, "type") == "file_search" for t in tools):
+        return ("the request uses file_search or vector_store_ids: what such a search finds would reach the model "
+                "unmasked, and the plugin cannot check it")
+    ran = _run_by_the_proxy(request_data, tools)
+    if ran:
+        return f"this proxy would run {ran} itself and give the model a result that cannot be checked"
+    mcp = [t for t in tools if _get(t, "type") == "mcp"]
+    if mcp and not mcp_results_checked and await _proxy_runs(mcp):
+        return ("the request has MCP tools this proxy runs itself, and their results would not be checked: add post_mcp_call "
+                "to the guardrail's `mode` (such a tool receives labels, not the real values)")
+    return None
+
+
+def _proxy_is_starting():
+    """Whether this is LiteLLM's proxy loading its config before it serves anything."""
+    frame = sys._getframe()
+    while frame is not None:
+        if frame.f_code.co_name == "_make_mounted_callback":  # one added over the API: stopping would leave no way to fix it
+            return False
+        if frame.f_code.co_name == "proxy_startup_event":
+            return True
+        frame = frame.f_back
+    return False
+
+
 class _Ident:
     """Who is calling: the LiteLLM key (owner) and the end user, if the application names one."""
 
@@ -585,69 +840,142 @@ class OpamiProtect(CustomGuardrail):
     streaming_transform_mode = "incremental_diff"
 
     def __init__(self, api_key=None, api_base=None, **kwargs):
+        # A guardrail whose __init__ raises an Exception is skipped by LiteLLM, which then serves every request
+        # without it. So a setup that is wrong never ends like that inside the proxy.
+        self.broken, self.mcp_seen, self.first_pass = None, OrderedDict(), OrderedDict()
+        given = dict(kwargs)
+        reason, self._reading = None, "a setting"
+        try:
+            self._configure(api_key, api_base, kwargs)
+        except Exception as e:
+            if "guardrail_name" not in given:  # made by your own code, not by LiteLLM from a config: a plain error
+                raise
+            # the text of another library's error can hold a part of a password or a key: only its type is said
+            reason = str(e) if str(e).startswith("Opami Protect") else f"Opami Protect: {self._reading} is not valid ({type(e).__name__})"
+        if reason is None:
+            return
+        # outside the `except` block, so that no traceback carries the error that was caught
+        if _proxy_is_starting():
+            message = reason + ". The gateway does not start: without this guardrail, requests would reach the model unmasked."
+            log.critical(message)
+            raise SystemExit(message)  # not an Exception: LiteLLM does not catch it
+        # the proxy is serving (a guardrail added or changed while it runs): it must not be stopped, so this
+        # guardrail stays in place and refuses its requests
+        self._refuse_everything(reason, given)
+
+    def _positive(self, value):
+        number = float(value)
+        if not 0 < number < float("inf"):
+            raise ValueError(f"Opami Protect: {self._reading} must be a number above 0")
+        return number
+
+    def _refuse_everything(self, reason, given):
+        self.broken, self.monitor, self.attachments = reason, False, "block"
+        self.mask_response_content = True
+        log.critical("%s. This guardrail refuses every request it is asked about until its setup is fixed.", reason)
+        base = {k: given[k] for k in ("guardrail_name", "event_hook", "default_on") if k in given}
+        if GuardrailEventHooks is not None:
+            base["supported_event_hooks"] = [getattr(GuardrailEventHooks, n) for n in ("pre_call", "post_call", "pre_mcp_call", "post_mcp_call")]
+        if CustomGuardrail is object:  # without LiteLLM (tests)
+            self.guardrail_name = base.get("guardrail_name")
+            self.event_hook = base.get("event_hook") if "pre_call" in _modes(base.get("event_hook")) else None
+            return
+        try:
+            _check_mode(base.get("event_hook"))
+            CustomGuardrail.__init__(self, **base)
+        except Exception:  # the mode itself is what is wrong: take every event
+            base.pop("event_hook", None)
+            CustomGuardrail.__init__(self, **base)
+
+    def _check_set_up(self):
+        if self.broken:
+            raise self._refuse("this guardrail is not set up correctly (see the gateway log)")
+
+    def _configure(self, api_key, api_base, kwargs):
         env = os.environ.get
+        self._reading = "OPAMI_API_KEY"
         self.api_key = api_key or env("OPAMI_API_KEY")
         if not self.api_key:
             raise ValueError("Opami Protect: set OPAMI_API_KEY or api_key in the guardrail config")
+        if not re.fullmatch(r"[!-~]+", self.api_key):  # else every call fails, with the key in the error
+            raise ValueError("Opami Protect: OPAMI_API_KEY has a space, a line break or another character a key cannot have")
+        self._reading = "OPAMI_BASE_URL"
         self.api_base = (api_base or env("OPAMI_BASE_URL") or DEFAULT_API_BASE).rstrip("/")
+        url = httpx.URL(self.api_base)
+        if url.scheme not in ("http", "https") or not url.host:
+            raise ValueError("Opami Protect: OPAMI_BASE_URL must be an http:// or https:// address")
+        self._reading = "OPAMI_EXCLUDE"
         self.model = kwargs.pop("opami_model", None) or env("OPAMI_MODEL") or DEFAULT_MODEL
         exclude = kwargs.pop("exclude", None) or env("OPAMI_EXCLUDE")
         self.exclude = [x.strip() for x in exclude.split(",") if x.strip()] if isinstance(exclude, str) else exclude
-        ttl = float(kwargs.pop("conversation_ttl_seconds", None) or env("OPAMI_CONVERSATION_TTL") or 3600)
+        self._reading = "OPAMI_CONVERSATION_TTL"
+        ttl = self._positive(_setting(kwargs, "conversation_ttl_seconds", "OPAMI_CONVERSATION_TTL", 3600))
         # the longest time the calls to the API of one request may take, all of them together
-        self.deadline = float(kwargs.pop("deadline_seconds", None) or env("OPAMI_DEADLINE") or 30)
-        self.connect_timeout = float(kwargs.pop("connect_timeout", None) or env("OPAMI_CONNECT_TIMEOUT") or CONNECT_TIMEOUT)
-        breaker = (kwargs.pop("breaker", None) or env("OPAMI_BREAKER") or "on").lower()
-        if breaker not in ("on", "off"):
+        self._reading = "OPAMI_DEADLINE"
+        self.deadline = self._positive(_setting(kwargs, "deadline_seconds", "OPAMI_DEADLINE", 30))
+        self._reading = "OPAMI_CONNECT_TIMEOUT"
+        self.connect_timeout = self._positive(_setting(kwargs, "connect_timeout", "OPAMI_CONNECT_TIMEOUT", CONNECT_TIMEOUT))
+        breaker = str(_setting(kwargs, "breaker", "OPAMI_BREAKER", "on")).lower()
+        if breaker not in ("on", "off", "true", "false"):  # YAML reads a bare on and off as true and false
             raise ValueError("Opami Protect: OPAMI_BREAKER must be on or off")
+        breaker = "on" if breaker in ("on", "true") else "off"
         self.breaker = _Breaker(breaker == "on")
         self.health, self.health_at = True, None  # the last answer of the health request, and when it was got
         # what protect mode does when the API cannot be reached (not when it refuses: a bad key, no credit, a
         # payload it will not take). "allow" sends the request to the model unmasked. Server configuration only.
-        self.allow_max = float(kwargs.pop("allow_max_seconds", None) or env("OPAMI_ALLOW_MAX_SECONDS") or 300)
-        self.on_error = (kwargs.pop("on_error", None) or env("OPAMI_ON_ERROR") or "block").lower()
+        self._reading = "OPAMI_ALLOW_MAX_SECONDS"
+        self.allow_max = self._positive(_setting(kwargs, "allow_max_seconds", "OPAMI_ALLOW_MAX_SECONDS", 300))
+        self.on_error = str(_setting(kwargs, "on_error", "OPAMI_ON_ERROR", "block")).lower()
         if self.on_error not in ("block", "allow"):
             raise ValueError("Opami Protect: OPAMI_ON_ERROR must be block or allow")
         if self.on_error == "allow" and breaker == "off":  # the breaker is what bounds how long allow may run
             raise ValueError("Opami Protect: OPAMI_ON_ERROR=allow needs OPAMI_BREAKER=on: the breaker times the outage that OPAMI_ALLOW_MAX_SECONDS limits")
         # "on": a value that stands only in the system or developer prompt is not put back, its label stays
-        hide = kwargs.pop("hide_system_values", None)
-        # not `or`: YAML reads a bare off as False, and a setting in the config beats the environment
-        hide = str(env("OPAMI_HIDE_SYSTEM_VALUES") or "off" if hide in (None, "") else hide).lower()
+        hide = str(_setting(kwargs, "hide_system_values", "OPAMI_HIDE_SYSTEM_VALUES", "off")).lower()
         if hide not in ("on", "off", "true", "false"):  # YAML reads a bare on and off as true and false
             raise ValueError("Opami Protect: OPAMI_HIDE_SYSTEM_VALUES must be on or off")
         self.hide_system_values = hide in ("on", "true")
         redis_url = kwargs.pop("redis_url", None) or env("OPAMI_REDIS_URL")
+        self._reading = "OPAMI_REDIS_URL"
+        if redis_url:
+            _check_redis_url(redis_url)
         self.secret = self.api_key.encode()
-        self.store = (RedisStore(redis_url, ttl, self.secret, lock_timeout=self.deadline + 30) if redis_url
+        self.store = (RedisStore(redis_url, ttl, self.secret, lock_timeout=self.deadline + 30, refuse=self._refuse) if redis_url
                       else MemoryStore(ttl))
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=self.connect_timeout))
+        self._reading = "OPAMI_CONCURRENCY"
         # the API runs a few detections per account at a time; one conversation's calls stay in order
-        self.in_flight = asyncio.Semaphore(int(env("OPAMI_CONCURRENCY") or 4))
+        concurrency = int(env("OPAMI_CONCURRENCY") or 4)
+        self._positive(concurrency)
+        self.in_flight = asyncio.Semaphore(concurrency)
         # files and images are not text: the plugin cannot mask them. "allow" lets them through as they
         # are, "block" refuses the request.
-        self.attachments = (kwargs.pop("attachments", None) or env("OPAMI_ATTACHMENTS") or "allow").lower()
+        self.attachments = str(_setting(kwargs, "attachments", "OPAMI_ATTACHMENTS", "allow")).lower()
         if self.attachments not in ("allow", "block"):
             raise ValueError("Opami Protect: OPAMI_ATTACHMENTS must be allow or block")
         # "protect" masks; "monitor" detects and counts, and sends the original text on
-        self.mode = (kwargs.pop("mode_of_work", None) or env("OPAMI_MODE") or "protect").lower()
+        self.mode = str(_setting(kwargs, "mode_of_work", "OPAMI_MODE", "protect")).lower()
         if self.mode not in ("protect", "monitor"):
             raise ValueError("Opami Protect: OPAMI_MODE must be protect or monitor")
         self.monitor = self.mode == "monitor"
         # what monitor mode does when Opami Protect fails: monitoring must not take a gateway down, so it lets the request through
-        self.monitor_on_error = (kwargs.pop("monitor_on_error", None) or env("OPAMI_MONITOR_ON_ERROR") or "allow").lower()
+        self.monitor_on_error = str(_setting(kwargs, "monitor_on_error", "OPAMI_MONITOR_ON_ERROR", "allow")).lower()
         if self.monitor_on_error not in ("allow", "block"):
             raise ValueError("Opami Protect: OPAMI_MONITOR_ON_ERROR must be allow or block")
         self.pending_stats, self.rows_seen, self.flusher, self.stats_warned = {}, {}, None, None  # counters not yet written; time of the last warning
         self.models, self.models_at = None, None
-        self.mcp_seen = OrderedDict()  # id of a request object LiteLLM asked an MCP event about -> (object, event, time)
         self.pending = OrderedDict()  # (LiteLLM call id, caller) -> what this call needs again when its answer comes
         self.anon = os.urandom(16).hex()  # keeps callers with no key apart from every other process's
         self.warned = False
-        restore_for = (kwargs.pop("mcp_restore", None) or env("OPAMI_MCP_RESTORE") or "all")
-        # which MCP tools may receive real values in their arguments: all, none, or exact pairs `server/tool`,
+        restore_for = _setting(kwargs, "mcp_restore", "OPAMI_MCP_RESTORE", "all")
+        # which MCP tools your application calls through the gateway may receive real values in their arguments (tools
+        # the proxy runs itself receive labels): all, none, or exact pairs `server/tool`,
         # a whole server `server/*`, or a tool of any server `*/tool`. No other form.
+        self._reading = "OPAMI_MCP_RESTORE"
         self.mcp_restore = self._parse_restore(restore_for)
+        self._reading = "the guardrail's mode or another of its LiteLLM fields"
+        self._reading = "`mode`"
+        _check_mode(kwargs.get("event_hook"))
         self.mcp_broken = bool(self._missing_for_mcp())
         if self.mcp_broken:
             log.error("Opami Protect: this LiteLLM lacks what MCP coverage needs (%s). Tool results may reach the model unmasked%s.",
@@ -655,7 +983,7 @@ class OpamiProtect(CustomGuardrail):
         if GuardrailEventHooks is not None:
             kwargs.setdefault("supported_event_hooks", [getattr(GuardrailEventHooks, n) for n in
                                                         ("pre_call", "post_call", "pre_mcp_call", "post_mcp_call")])
-        super().__init__(**kwargs)
+        super().__init__(**(kwargs if CustomGuardrail is not object else {}))
         # The plugin rewrites answers. On routes whose streams LiteLLM translates (the Anthropic Messages API,
         # /v1/messages) LiteLLM hands a stream to the guardrail's own hook below only when this is set;
         # otherwise it runs a path that checks the stream and drops every rewrite, labels included.
@@ -1105,6 +1433,7 @@ class OpamiProtect(CustomGuardrail):
         return str(getattr(kind, "value", kind)) == "call_mcp_tool"
 
     async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        self._check_set_up()
         mcp = self._is_mcp(request_data, logging_obj)
         counted = (input_type == "request") != mcp  # a request, or the result of an MCP tool
         tally, error = new_tally(), None
@@ -1243,17 +1572,58 @@ class OpamiProtect(CustomGuardrail):
                     self.stats_warned = time.monotonic()
                     log.warning("Opami Protect: the counters could not be written to the store and were dropped (%s)", type(e).__name__)
 
+    def _checks_mcp_results(self, request_data):
+        """Whether LiteLLM will ask this guardrail about the results of this request's MCP tools. Asks the parent: our own
+        should_run_guardrail would note the request as an MCP call."""
+        if self.mcp_broken:
+            return False
+        parent = getattr(super(), "should_run_guardrail", None)
+        if parent is None:
+            return "post_mcp_call" in _modes(getattr(self, "event_hook", None))
+        event = getattr(GuardrailEventHooks, "post_mcp_call", None)
+        return event is not None and bool(parent(data=request_data, event_type=event))
+
+    async def _refuse_unchecked_tools(self, request_data):
+        if not self.monitor:
+            why = await _unchecked_tools(request_data, self._checks_mcp_results(request_data))
+            if why:
+                raise self._refuse(why)
+
+    def _put_back(self, request_data):
+        """Undoes what the scan-time pass replaced in this request, so that one pass with one label table masks all of it,
+        and forgets the originals. Returns what each replaced text goes back to."""
+        done = self.first_pass.pop(id(request_data), None)
+        if not done:
+            return {}
+        _, before, timer = done
+        timer.cancel()
+        was = {holder[key]: value for holder, key, value in before}
+        for holder, key, value in before:
+            holder[key] = value
+        return was
+
     async def _apply(self, inputs, request_data, input_type, logging_obj, mcp):
+        if input_type == "request":
+            was = self._put_back(request_data)
+        else:  # the answer: only forget, the request keeps its labels (LiteLLM's log callbacks share its objects)
+            was, done = {}, self.first_pass.pop(id(request_data), None)
+            if done:
+                done[2].cancel()
+        if was and inputs.get("texts"):  # LiteLLM may have read some of them after the scan
+            inputs["texts"] = [was.get(t, t) if isinstance(t, str) else t for t in inputs["texts"]]
         if mcp:
             return await self._apply_mcp(inputs, request_data, input_type, logging_obj)
         # first of all, also for a request with no text at all
         if input_type == "request" and not self.monitor and self.attachments == "block" and (inputs.get("images") or _has_attachment(request_data)):
             raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
+        if input_type == "request":
+            await self._refuse_unchecked_tools(request_data)
         texts = inputs.get("texts") or []
         ident = self._identity(request_data)
         if input_type != "request" and not self.monitor:
             await self._link_response(ident, getattr(request_data.get("response"), "id", None), self._get_call(request_data, ident))
-        if not texts and not inputs.get("tool_calls"):
+        unread = _unread(request_data) if input_type == "request" else []
+        if not texts and not inputs.get("tool_calls") and not unread:
             return inputs
 
         if input_type == "request":
@@ -1262,7 +1632,8 @@ class OpamiProtect(CustomGuardrail):
             named = self._session(request_data) if ident.known else None
             prev = request_data.get("previous_response_id")
             prev = prev if isinstance(prev, str) and prev and ident.known and not named else None
-            hist = [t if isinstance(t, str) else repr(t) for t in texts]
+            # without any text of a message, the tool calls and documents tell one conversation from another
+            hist = [t if isinstance(t, str) else repr(t) for t in texts] or [holder[key] for holder, key, _ in unread]
             if named:
                 entry, places = self._key("s", ident.owner, ident.who, named), []
             elif prev:  # the request holds only the new turn: the memory is found by the response it continues
@@ -1293,13 +1664,27 @@ class OpamiProtect(CustomGuardrail):
                 token = _deadline.set(time.monotonic() + self.deadline)
                 try:
                     async def mask_one(s):
-                        return (await self._mask([s], memory, shown, keep=not self.monitor))[0] if len(s) > 2 else s
+                        return (await self._mask([s], memory, shown, keep=not self.monitor))[0] if len(s) > 2 or not s.isascii() else s
 
                     masked = await self._mask(texts, memory, shown, keep=not self.monitor) if texts else texts
+                    # what LiteLLM hands to no guardrail; not part of `hist`, so a history is still found
+                    plain = [h[k] for h, k, arguments in unread if not arguments]
+                    plain = iter(await self._mask(plain, memory, shown, keep=not self.monitor) if plain else [])
+                    rewritten = []
+                    for holder, key, arguments in unread:
+                        if arguments:
+                            call = {"function": {"arguments": holder[key]}}
+                            await self._tool_calls({"tool_calls": [call]}, mask_one)
+                            rewritten.append((holder, key, call["function"]["arguments"]))
+                        else:
+                            rewritten.append((holder, key, next(plain)))
                     # monitor mode counts what the API finds, and sends the original on
                     await self._tool_calls({"tool_calls": copy.deepcopy(inputs.get("tool_calls"))} if self.monitor else inputs, mask_one)
-                    if texts and not self.monitor:
-                        inputs["texts"] = masked
+                    if not self.monitor:  # written only when all of it was masked
+                        for holder, key, value in rewritten:
+                            holder[key] = value
+                        if texts:
+                            inputs["texts"] = masked
                 finally:
                     _deadline.reset(token)
                 if not self.monitor:  # the labels this conversation has shown to the model: all an MCP call may restore
@@ -1407,7 +1792,7 @@ class OpamiProtect(CustomGuardrail):
         async def mask_all(memory, keep):
             issued_all, out = set(), []
             for t in texts:
-                if not (isinstance(t, str) and len(t) > 2):
+                if not (isinstance(t, str) and (len(t) > 2 or not t.isascii())):
                     out.append(t)
                     continue
                 issued = set()
@@ -1445,11 +1830,36 @@ class OpamiProtect(CustomGuardrail):
     async def async_scan_request_attachments(self, data, call_type=None, **kwargs):
         """LiteLLM calls this before the model for every request, while apply_guardrail is not called for
         a request without text (an image alone)."""
-        if self.attachments == "block" and not self.monitor and _has_attachment(data):
+        self._check_set_up()
+        try:
+            await self._refuse_unchecked_tools(data)
+            if self.attachments == "block" and not self.monitor and _has_attachment(data):
+                raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
+        except Exception:
             tally = new_tally()
             tally["refused"] = 1
             await self._record(data, None, False, True, tally)
-            raise self._refuse("the request carries a file or an image, and this gateway is set to refuse them")
+            raise
+        # LiteLLM does not call apply_guardrail for a request whose only text is a document or an earlier tool call
+        self._put_back(data)
+        if not _has_message_text(data) and _unread(data):
+            before = [(holder, key, holder[key]) for holder, key, _ in _unread(data)]
+            await self.apply_guardrail({"texts": []}, data, "request")
+            if not self.monitor:
+                # kept in memory only, until LiteLLM's own call for this request, its answer, or SEEN_TTL seconds
+                timer = asyncio.get_running_loop().call_later(SEEN_TTL, self.first_pass.pop, id(data), None)
+                self.first_pass[id(data)] = (data, before, timer)
+                while len(self.first_pass) > MAX_CALLS:
+                    self.first_pass.popitem(last=False)[1][2].cancel()
+
+    async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        """LiteLLM calls this with the settings of the chosen model merged into the request: a vector store or a
+        tool set there is in no request a guardrail sees."""
+        if self.should_run_guardrail(data=kwargs, event_type=getattr(GuardrailEventHooks, "pre_call", "pre_call")):
+            self._check_set_up()
+            await self._refuse_unchecked_tools(kwargs)
+        parent = getattr(super(), "async_pre_call_deployment_hook", None)
+        return await parent(kwargs, call_type) if parent else kwargs
 
     async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
         """LiteLLM hands this the content blocks of an MCP tool result, for every guardrail whether or not it was chosen for the
@@ -1460,6 +1870,8 @@ class OpamiProtect(CustomGuardrail):
           and goes on as it is with allow.
         Monitor mode leaves the result as it is."""
         blocks = getattr(response_obj, "mcp_tool_call_response", None)
+        if self.broken:  # before anything that reads a setting: the setup stopped somewhere on the way
+            return self._remove_blocks(kwargs, response_obj)
         if self.monitor or not isinstance(blocks, list) or not isinstance(kwargs, dict):
             return None
         kind = lambda b: str(_get(b, "type"))
@@ -1471,11 +1883,7 @@ class OpamiProtect(CustomGuardrail):
         if self.should_run_guardrail(data=kwargs, event_type=event) is not True:
             return None  # this guardrail was not chosen for the call
         notice_text = "[A file or an image in this tool result was removed: Opami Protect is set to refuse them.]"
-        try:
-            from mcp.types import TextContent
-            notice = lambda t: TextContent(type="text", text=t)
-        except Exception:
-            notice = lambda t: {"type": "text", "text": t}
+        notice = _text_block
         tally, out, changed = new_tally(), [], False
         for b in blocks:
             text = resource_text(b)
@@ -1502,6 +1910,22 @@ class OpamiProtect(CustomGuardrail):
         response_obj.mcp_tool_call_response = out
         if tally["refused"]:
             await self._record(kwargs, None, True, False, tally)
+        return response_obj
+
+    def _remove_blocks(self, kwargs, response_obj):
+        """A guardrail that is not set up checks nothing: every block of an MCP result that is not plain text is
+        replaced. The plain text is refused by apply_guardrail."""
+        blocks = getattr(response_obj, "mcp_tool_call_response", None)
+        if not isinstance(blocks, list) or all(str(_get(b, "type")) == "text" for b in blocks):
+            return None
+        try:
+            event = getattr(GuardrailEventHooks, "post_mcp_call", "post_mcp_call")
+            if self.should_run_guardrail(data=kwargs, event_type=event) is not True:
+                return None  # this guardrail was not chosen for the call
+        except Exception:  # it cannot be told: remove
+            pass
+        notice = _text_block("[A part of this tool result was removed: Opami Protect is not set up correctly and could not check it.]")
+        response_obj.mcp_tool_call_response = [b if str(_get(b, "type")) == "text" else notice for b in blocks]
         return response_obj
 
     # -- streams of chat completions and of the Responses API
@@ -1603,6 +2027,7 @@ class OpamiProtect(CustomGuardrail):
         """LiteLLM passes every streamed answer of a chat completion or a Responses call through here. For
         these LiteLLM's own stream handling for guardrails restores neither tool-call arguments nor Responses
         text. What is held back is released when the stream ends, also when it ends with an error."""
+        self._check_set_up()
         ident = self._identity(request_data)
         state = self._get_call(request_data, ident)
         if self.monitor:  # nothing is restored, the answer is only noted as known history

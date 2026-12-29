@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
 os.environ.setdefault("OPAMI_API_KEY", "opk_test")
-from opami_guardrail import OpamiProtect, __version__, _get, holdback, note_spellings, restore, split_text, values_of
+from opami_guardrail import RedisStore, OpamiProtect, __version__, _get, holdback, note_spellings, restore, split_text, values_of
 
 NAMES = {"Marta Kowalczyk": "person.name.full", "Henrik Solberg": "person.name.full", "marta@example.com": "contact.email"}
 WORD = {"person.name.full": "PERSON", "contact.email": "EMAIL"}
@@ -2167,6 +2167,481 @@ def test_a_setting_in_the_config_beats_the_environment_also_when_it_is_off():
         assert not ana_plugin(hide_system_values="off").hide_system_values
     finally:
         del os.environ["OPAMI_HIDE_SYSTEM_VALUES"]
+
+
+# ---- a wrong setup never leaves the proxy running without the guardrail
+
+BAD_SETUPS = ({"api_key": None}, {"on_error": "blok"}, {"mcp_restore": "crm"}, {"breaker": "maybe"}, {"attachments": "blok"},
+              {"mode_of_work": "monitr"}, {"monitor_on_error": False}, {"on_error": False}, {"deadline_seconds": "soon"})
+
+
+def from_litellm(fn):
+    """Runs `fn` with no key in the environment."""
+    key = os.environ.pop("OPAMI_API_KEY")
+    try:
+        return fn()
+    finally:
+        os.environ["OPAMI_API_KEY"] = key
+
+
+def guardrail_as_litellm_makes_it(settings):
+    return OpamiProtect(**{"api_key": "opk_test", "guardrail_name": "opami-protect", "default_on": True, **settings})
+
+
+def proxy_startup_event(settings):  # the name of LiteLLM's startup function
+    return guardrail_as_litellm_makes_it(settings)
+
+
+def test_a_wrong_setup_stops_the_proxy_at_start_with_an_error_that_litellm_does_not_catch():
+    for bad in BAD_SETUPS:
+        try:
+            from_litellm(lambda: proxy_startup_event(bad))
+        except SystemExit as e:
+            assert "does not start" in str(e) and "Opami Protect" in str(e), e
+        else:
+            raise AssertionError(bad)
+
+
+def test_a_wrong_setup_while_the_proxy_runs_refuses_the_requests_and_stops_nothing():
+    for bad in BAD_SETUPS + ({"event_hook": "pre_cal"},):
+        g = from_litellm(lambda: guardrail_as_litellm_makes_it(bad))
+        if not g.broken:
+            assert "event_hook" in bad  # only LiteLLM knows the modes
+            continue
+        for direction in ("request", "response"):
+            try:
+                asyncio.run(g.apply_guardrail({"texts": ["Marta Kowalczyk"]}, {"messages": []}, direction))
+            except Exception as e:
+                assert "not set up correctly" in str(e)
+            else:
+                raise AssertionError(bad)
+
+
+def test_breaker_off_in_the_config_is_off():
+    assert OpamiProtect(api_key="opk_test", breaker=False).breaker.on is False
+    assert OpamiProtect(api_key="opk_test", breaker=True).breaker.on is True
+
+
+def test_a_broken_guardrail_lets_no_block_of_an_mcp_result_through():
+    for monitor in (None, "monitor"):  # a setup that asked for monitor mode and is wrong somewhere else
+        g = from_litellm(lambda: guardrail_as_litellm_makes_it({"mode_of_work": monitor, "on_error": "blok"}))
+        g.should_run_guardrail = lambda data, event_type: True
+        resp = NS(mcp_tool_call_response=[{"type": "text", "text": "hi"}, resource_block("Henrik Solberg"), {"type": "image", "data": "A"}])
+        blocks = asyncio.run(g.async_post_mcp_tool_call_hook({}, resp, None, None)).mcp_tool_call_response
+        assert [_get(b, "type") for b in blocks] == ["text"] * 3 and _get(blocks[0], "text") == "hi"
+        assert "Henrik" not in str(blocks) and "removed" in str(blocks[1])
+        g.should_run_guardrail = lambda data, event_type: False  # not chosen for this call: not its result to change
+        assert asyncio.run(g.async_post_mcp_tool_call_hook({}, NS(mcp_tool_call_response=[resource_block("x")]), None, None)) is None
+
+
+SECRET = "s3cretPW"
+BAD_SECRETS = (("OPAMI_REDIS_URL", {"redis_url": f"redis://user:{SECRET}/ss@host:6379/0"}),
+               ("OPAMI_REDIS_URL", {"redis_url": f"redis://:{SECRET}#x@host"}),
+               ("OPAMI_REDIS_URL", {"redis_url": f"redis://:12/{SECRET}@host"}),
+               ("OPAMI_BASE_URL", {"api_base": f"http://user:{SECRET}/ss@host"}),
+               ("OPAMI_API_KEY", {"api_key": f"opk_{SECRET}\n"}),
+               ("OPAMI_API_KEY", {"api_key": f"opk_{SECRET}é"}),
+               ("OPAMI_DEADLINE", {"deadline_seconds": SECRET}),
+               ("OPAMI_CONVERSATION_TTL", {"conversation_ttl_seconds": SECRET}))
+
+
+def test_no_secret_reaches_the_start_error_its_traceback_or_the_log():
+    import io
+    import logging
+    import traceback
+    for name, bad in BAD_SECRETS:
+        for start in (True, False):
+            said = io.StringIO()
+            handler = logging.StreamHandler(said)
+            logging.getLogger("opami_guardrail").addHandler(handler)
+            try:
+                from_litellm(lambda: (proxy_startup_event if start else guardrail_as_litellm_makes_it)(bad))
+                assert not start, bad
+            except SystemExit as e:
+                said.write("".join(traceback.format_exception(e)))
+                assert e.__cause__ is None and e.__context__ is None
+            finally:
+                logging.getLogger("opami_guardrail").removeHandler(handler)
+            text = said.getvalue()
+            assert name in text and SECRET not in text, (name, text[-300:])
+            assert name != "OPAMI_REDIS_URL" or "%2F" in text
+
+
+def stops_at_start(settings):
+    try:
+        from_litellm(lambda: proxy_startup_event(settings))
+    except SystemExit as e:
+        return str(e)
+    return ""
+
+
+def test_a_mode_without_pre_call_masks_nothing_so_it_stops_the_start():
+    for mode in ("post_call", "logging_only", "pre_mcp_call", ["post_call", "pre_mcp_call", "post_mcp_call"], [],
+                 NS(tags={"a": "post_call"}, default=None)):
+        assert "pre_call" in stops_at_start({"event_hook": mode}), mode
+        g = from_litellm(lambda: guardrail_as_litellm_makes_it({"event_hook": mode}))  # added while running
+        assert g.broken and getattr(g, "event_hook", None) is None  # it is asked about every event, and refuses
+    for mode in ("pre_call", ["pre_call", "post_call"], None):
+        assert stops_at_start({"event_hook": mode}) == "", mode
+
+
+def test_a_mode_by_tag_needs_pre_call_in_the_default_and_in_every_tag():
+    for tags, default, named in (({"a": "pre_call"}, None, "default"), ({"a": "pre_call"}, "post_call", "default"),
+                                 ({"a": "pre_call", "batch": "post_call"}, "pre_call", "batch"),
+                                 ({"batch": ["post_call", "pre_mcp_call"]}, ["pre_call"], "batch"), ({"batch": []}, "pre_call", "batch")):
+        said = stops_at_start({"event_hook": NS(tags=tags, default=default)})
+        assert "pre_call" in said and named in said, (tags, default, said)
+    assert stops_at_start({"event_hook": NS(tags={"a": "pre_call"}, default=["pre_call", "post_call"])}) == ""
+
+
+def test_a_request_that_has_litellm_search_documents_is_refused():
+    for extra in ({"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]}, {"vector_store_ids": ["vs_1"]}):
+        g = plugin()
+        req = {"messages": [], "metadata": {}, **extra}
+        for go in (g.apply_guardrail({"texts": ["salary?"]}, req, "request"), g.async_scan_request_attachments(req)):
+            try:
+                asyncio.run(go)
+            except Exception as e:
+                assert "file_search" in str(e) and "unmasked" in str(e), e
+            else:
+                raise AssertionError(extra)
+        assert not g.calls
+    g = plugin()
+    g.monitor = True
+    asyncio.run(g.async_scan_request_attachments({"tools": [{"type": "file_search"}]}))
+
+
+def test_numbers_not_above_zero_and_addresses_that_are_not_http_stop_the_start():
+    for name, key in (("OPAMI_CONVERSATION_TTL", "conversation_ttl_seconds"), ("OPAMI_DEADLINE", "deadline_seconds"),
+                      ("OPAMI_CONNECT_TIMEOUT", "connect_timeout"), ("OPAMI_ALLOW_MAX_SECONDS", "allow_max_seconds")):
+        for value in (-1, 0, "0", "nan", "inf", False):
+            assert name in stops_at_start({key: value}), (name, value)
+        assert stops_at_start({key: 5}) == ""
+    for value in ("0", "-1"):
+        os.environ["OPAMI_CONCURRENCY"] = value
+        try:
+            assert "OPAMI_CONCURRENCY" in stops_at_start({}), value
+        finally:
+            del os.environ["OPAMI_CONCURRENCY"]
+    for url in ("localhost:8000", "api-protect.opami.ai", "ftp://host", "https://"):
+        assert "OPAMI_BASE_URL" in stops_at_start({"api_base": url}), url
+    assert stops_at_start({"api_base": "http://127.0.0.1:1"}) == ""
+
+
+def test_a_redis_address_with_an_unencoded_at_sign_stops_the_start():
+    for url in ("redis://user:a@b@host:6379/0", "redis://:x@host/a@b", "rediss://:p@ss/w@host", "redis://host/0?x=a@b"):
+        assert "%40" in stops_at_start({"redis_url": url}), url
+
+
+def test_a_redis_error_is_told_as_our_own_refusal_with_its_type_only():
+    import traceback
+
+    class Broken(FakeRedis):
+        async def getex(self, *a, **k):
+            raise ConnectionError(f"Error connecting to redis://:{SECRET}@host")
+
+    g = plugin()
+    g.store = RedisStore("redis://unused", 60, b"secret", client=Broken(), refuse=g._refuse)
+    try:
+        asyncio.run(g.apply_guardrail({"texts": ["hello there"]}, {"messages": [], "metadata": {}}, "request"))
+    except Exception as e:
+        text = "".join(traceback.format_exception(e))
+        assert "Opami Protect: Redis cannot be used (ConnectionError)" in str(e) and SECRET not in text, text[-400:]
+    else:
+        raise AssertionError("not refused")
+
+
+def refusal(request, monitor=False, hook="apply", modes=None, mcp_broken=False):
+    """What the plugin says when it refuses this request, or "" when it lets it through."""
+    g = plugin()
+    g.monitor, g.mcp_broken = monitor, mcp_broken
+    if modes:
+        g.event_hook, g.default_on = modes, True
+    req = {"messages": [], "metadata": {}, **request}
+    go = (g.apply_guardrail({"texts": ["salary?"]}, req, "request") if hook == "apply" else
+          g.async_scan_request_attachments(req) if hook == "scan" else g.async_pre_call_deployment_hook(req, None))
+    try:
+        asyncio.run(go)
+    except Exception as e:
+        assert not g.calls
+        return str(e)
+    return ""
+
+
+def test_every_tool_a_request_defines_is_looked_at():
+    search, ids = {"type": "file_search"}, {"type": "function", "vector_store_ids": ["vs_1"]}
+    item = lambda tool: {"type": "additional_tools", "role": "developer", "tools": [tool]}
+    update = {"type": "configuration_update", "tools": {"add": [{"definition": search}]}}
+    for request in ({"tools": [ids]}, {"tools": [{"vector_store_ids": ["vs_1"]}]}, {"input": [item(search)]}, {"input": [item(ids)]},
+                    {"input": [update]}, {"extra_body": {"tools": [search]}}, {"extra_body": {"vector_store_ids": ["vs_1"]}},
+                    {"extra_body": {"input": [item(search)]}}):
+        for hook in ("apply", "scan", "deployment"):
+            assert "vector_store_ids" in refusal(request, hook=hook), (request, hook)
+    for request in ({"tools": [{"type": "function"}]}, {"input": [item({"type": "function"})], "extra_body": {"seed": 1}}):
+        assert refusal(request) == "", request
+
+
+def test_mcp_tools_the_proxy_runs_are_allowed_only_when_their_results_are_masked():
+    import opami_guardrail as m
+
+    async def runs(tools):
+        return any(t["server_url"].startswith("litellm_proxy") for t in tools)
+
+    real, m._proxy_runs = getattr(m, "_proxy_runs", None), runs
+    try:
+        ours = {"type": "mcp", "server_url": "litellm_proxy/mcp/crm"}
+        for request in ({"tools": [ours]}, {"input": [{"type": "additional_tools", "tools": [ours]}]}, {"extra_body": {"tools": [ours]}}):
+            for modes in (["pre_call", "post_call"], ["pre_call", "post_call", "pre_mcp_call"]):
+                assert "add post_mcp_call" in refusal(request, modes=modes), (request, modes)
+            for modes in (["pre_call", "post_call", "pre_mcp_call", "post_mcp_call"], ["pre_call", "post_mcp_call"]):
+                for hook in ("apply", "scan", "deployment"):
+                    assert refusal(request, modes=modes, hook=hook) == "", (request, modes, hook)
+        assert refusal({"tools": [ours]}, modes=["pre_call", "post_mcp_call"], mcp_broken=True)
+        assert refusal({"tools": [{"type": "mcp", "server_url": "https://mcp.example.com"}]}) == ""
+        assert refusal({"tools": [ours]}, monitor=True) == ""
+    finally:
+        m._proxy_runs = real
+
+
+def test_tools_that_litellm_runs_itself_are_refused():
+    import opami_guardrail as m
+    on = set()
+    real = getattr(m, "_intercepts", None), getattr(m, "_is_web_search", None)
+    m._intercepts = lambda module, name: module in on
+    m._is_web_search = lambda t: str(t.get("type")).startswith("web_search")
+    search, code = {"tools": [{"type": "web_search"}]}, {"tools": [{"type": "code_interpreter"}]}
+    options = {"web_search_options": {}}
+    skills = ({"tools": [{"type": "function", "function": {"name": "litellm_code_execution"}}]},
+              {"container": {"skills": [{"skill_id": "litellm_skill_1"}]}},
+              {"extra_body": {"container": {"skills": [{"skill_id": "litellm_skill_1"}]}}})
+    try:
+        for request in (search, code, options):
+            assert refusal(request) == "", request  # LiteLLM is not set to run them: the provider does
+        on.update({"websearch_interception", "code_interpreter_interception"})
+        for request, named in ((search, "web search"), (options, "web search"), (code, "code_interpreter"),
+                               *((r, "skill") for r in skills)):
+            for hook in ("apply", "scan", "deployment"):
+                said = refusal(request, hook=hook)
+                assert named in said and "cannot be checked" in said, (request, hook, said)
+        assert refusal({"container": {"skills": [{"skill_id": "pptx"}]}, "tools": [{"type": "function"}]}) == ""
+    finally:
+        m._intercepts, m._is_web_search = real
+
+
+def test_a_store_or_tool_set_on_the_model_is_refused_when_litellm_picks_the_model():
+    for settings in ({"vector_store_ids": ["vs_1"]}, {"tools": [{"type": "file_search"}]}):
+        assert "vector_store_ids" in refusal(settings, hook="deployment"), settings
+        assert refusal(settings, hook="deployment", monitor=True) == ""
+    assert refusal({"model": "openai/x"}, hook="deployment") == ""
+
+
+def sent_on(g, request, texts=("Marta Kowalczyk wrote.",)):
+    """The request as the plugin leaves it for the model."""
+    req = {"metadata": {"user_api_key_hash": "k1"}, **request}
+    asyncio.run(g.apply_guardrail({"texts": list(texts)}, req, "request"))
+    return req
+
+
+def test_arguments_of_earlier_tool_calls_on_responses_are_masked_with_the_conversations_labels():
+    items = lambda: [{"role": "user", "content": "Marta Kowalczyk wrote."},
+                     {"type": "function_call", "call_id": "1", "name": "f", "arguments": json.dumps({"to": "Marta Kowalczyk", "cc": ["Henrik Solberg"], "n": 3})},
+                     {"type": "custom_tool_call", "call_id": "2", "name": "g", "input": "mail Henrik Solberg"},
+                     {"type": "mcp_call", "name": "h", "arguments": '{"q": "Henrik Solberg"}', "output": "Henrik Solberg, Lisbon", "error": "no Henrik Solberg"},
+                     {"type": "local_shell_call_output", "output": "Henrik Solberg"}]
+    out = sent_on(plugin(), {"input": items()})["input"]
+    assert json.loads(out[1]["arguments"]) == {"to": "[PERSON_1]", "cc": ["[PERSON_2]"], "n": 3}
+    assert out[2]["input"] == "mail [PERSON_2]" and json.loads(out[3]["arguments"]) == {"q": "[PERSON_2]"}
+    assert out[3]["output"] == "[PERSON_2], Lisbon" and out[3]["error"] == "no [PERSON_2]" and out[4]["output"] == "[PERSON_2]"
+    g = plugin()
+    g.monitor = True
+    assert sent_on(g, {"input": items()})["input"] == items() and g.calls
+
+
+def test_the_conversation_is_still_found_by_its_history_when_it_has_tool_calls():
+    g = plugin()
+    call = {"type": "function_call", "call_id": "1", "name": "f", "arguments": '{"to": "Henrik Solberg"}'}
+    first = [{"role": "user", "content": "Marta Kowalczyk wrote."}]
+    sent_on(g, {"input": [*first, dict(call)]})
+    out = sent_on(g, {"input": [*first, dict(call), {"role": "user", "content": "And?"}]}, ("Marta Kowalczyk wrote.", "And?"))
+    assert out["input"][1]["arguments"] == '{"to": "[PERSON_2]"}'
+    assert [c[0] for c in g.calls] == ["Marta Kowalczyk wrote.", "Henrik Solberg", "And?"]  # nothing is sent twice
+
+
+def test_text_documents_are_masked_also_inside_a_tool_result():
+    doc = lambda: {"type": "document", "title": "Henrik Solberg", "context": "from Henrik Solberg",
+                   "source": {"type": "text", "media_type": "text/plain", "data": "Henrik Solberg earns."}}
+    blocks = {"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": "Henrik Solberg"}]}}
+    plain = {"type": "document", "source": {"type": "content", "content": "Henrik Solberg"}}
+    result = {"type": "search_result", "source": "crm/Henrik Solberg", "title": "Henrik Solberg", "content": [{"type": "text", "text": "Henrik Solberg"}]}
+    messages = [{"role": "user", "content": [doc(), blocks, plain, result, {"type": "tool_result", "tool_use_id": "1", "content": [doc()]}]}]
+    out = sent_on(plugin(), {"messages": messages}, ())["messages"]
+    assert "Henrik" not in json.dumps(out) and json.dumps(out).count("[PERSON_1]") == 11, out
+
+
+def test_a_callers_own_fallbacks_that_carry_messages_are_refused():
+    text = [{"role": "user", "content": "Marta Kowalczyk"}]
+    for request in ({"fallbacks": [{"model": "b", "messages": text}]}, {"context_window_fallbacks": [{"a": [{"model": "b", "input": "x"}]}]},
+                    {"content_policy_fallbacks": [{"model": "b", "messages": text}]}, {"extra_body": {"fallbacks": [{"model": "b", "input": text}]}}):
+        assert "fallbacks" in refusal(request), request
+        assert refusal(request, monitor=True) == ""
+    assert refusal({"fallbacks": ["b", {"model": "c"}]}) == ""
+
+
+def test_every_string_of_a_tool_item_of_any_type_is_masked_but_not_what_the_protocol_matches_on():
+    n = "Henrik Solberg"
+    items = [{"type": "invented_call", "id": n, "call_id": n, "name": n, "status": n, "deep": {"a": [n, {"b": n}]}, "encrypted_content": n},
+             {"type": "shell_call", "call_id": "1", "action": {"commands": ["mail " + n], "type": "exec"}},
+             {"type": "shell_call_output", "call_id": "1", "output": [{"stdout": n, "stderr": n, "outcome": {"type": "exit", "exit_code": 0}}]},
+             {"type": "apply_patch_call", "call_id": "2", "operation": {"type": "create_file", "path": n, "diff": "+" + n}},
+             {"type": "local_shell_call", "call_id": "3", "action": {"type": "exec", "command": ["echo", n], "env": {"WHO": n}}},
+             {"type": "computer_call_output", "call_id": "4", "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + n}},
+             {"type": "reasoning", "id": "r", "encrypted_content": n, "summary": []}]
+    out = sent_on(plugin(), {"input": [{"role": "user", "content": "Marta Kowalczyk wrote."}, *json.loads(json.dumps(items))]})["input"][1:]
+    assert out[0] == {**items[0], "deep": {"a": ["[PERSON_2]", {"b": "[PERSON_2]"}]}}, out[0]
+    assert out[1]["action"] == {"commands": ["mail [PERSON_2]"], "type": "exec"} and out[2]["output"][0]["stderr"] == "[PERSON_2]"
+    assert out[3]["operation"] == {"type": "create_file", "path": "[PERSON_2]", "diff": "+[PERSON_2]"}
+    assert out[4]["action"]["env"] == {"WHO": "[PERSON_2]"} and out[5:] == items[5:]
+
+
+def test_custom_tool_calls_on_chat_are_masked():
+    call = {"id": "1", "type": "custom", "custom": {"name": "Henrik Solberg", "input": "mail Henrik Solberg"}}
+    out = sent_on(plugin(), {"messages": [{"role": "assistant", "tool_calls": [call]}]})["messages"]
+    assert out[0]["tool_calls"][0]["custom"] == {"name": "Henrik Solberg", "input": "mail [PERSON_2]"}
+
+
+def test_a_request_whose_only_text_is_a_document_or_a_tool_call_is_masked_when_litellm_scans_it():
+    doc = [{"role": "user", "content": [{"type": "document", "source": {"type": "text", "data": "Henrik Solberg"}}]}]
+    call = [{"type": "function_call", "call_id": "1", "name": "f", "arguments": '{"to": "Henrik Solberg"}'}]
+    for request in ({"messages": doc}, {"input": call}):
+        g = plugin()
+        req = {"metadata": {"user_api_key_hash": "k1"}, **json.loads(json.dumps(request))}
+        asyncio.run(g.async_scan_request_attachments(req))
+        assert "Henrik" not in json.dumps(req) and "[PERSON_1]" in json.dumps(req), req
+    g = plugin()
+    req = {"input": [{"role": "user", "content": "hello"}, *call]}
+    asyncio.run(g.async_scan_request_attachments(req))
+    assert not g.calls  # apply_guardrail does it
+
+
+def test_a_callers_own_fallbacks_may_name_models_only():
+    for extra in ({"prompt": "x"}, {"system": "x"}, {"instructions": "x"}, {"extra_body": {"a": "x"}}, {"temperature": 0}):
+        assert "fallbacks" in refusal({"fallbacks": [{"model": "b", **extra}]}), extra
+    for value in ([{"a": ["b"]}], [["b"]], {"model": "b"}, "b"):
+        assert "fallbacks" in refusal({"context_window_fallbacks": value}), value
+    assert refusal({"fallbacks": ["b", {"model": "c"}], "content_policy_fallbacks": []}) == ""
+
+
+def test_only_a_whole_base64_data_address_is_left_alone():
+    texts = ["data: Henrik Solberg", "data:\n  owner: Henrik Solberg", "data:text/plain,Henrik Solberg", "data:text/plain;base64,aGk= Henrik Solberg.", "data:text/plain;base64,Henrik Solberg"]
+    items = [{"type": "shell_call_output", "output": [{"stdout": t}]} for t in texts]
+    items.append({"type": "shell_call_output", "output": [{"stdout": "data:image/png;base64,aGVsbG8gd29ybGQgaGVsbG8gd29ybGQgaGVsbG8="}]})
+    out = sent_on(plugin(), {"input": items})["input"]
+    assert "Henrik" not in json.dumps(out) and out[-1]["output"][0]["stdout"] == "data:image/png;base64,aGVsbG8gd29ybGQgaGVsbG8gd29ybGQgaGVsbG8="
+
+
+def test_protocol_keys_inside_free_objects_are_masked():
+    n = "Henrik Solberg"
+    inside = {"id": n, "type": n, "detail": n, "file_id": n, "signature": n, "tools": [n]}
+    items = [{"type": "tool_search_call", "call_id": "1", "arguments": dict(inside)},
+             {"type": "file_search_call", "results": [{"attributes": dict(inside)}]},
+             {"type": "function_call_output", "call_id": "2", "output": [{"type": "input_file", "file_id": "file-abc12345xyz"}]}]
+    out = sent_on(plugin(), {"input": items})["input"]
+    assert n not in json.dumps(out), out
+    assert out[2]["output"][0] == {"type": "input_file", "file_id": "file-abc12345xyz"}
+
+
+def test_a_request_with_both_or_neither_of_messages_and_input_is_masked_by_the_scan():
+    call = {"type": "function_call", "call_id": "1", "name": "f", "arguments": '{"to": "Henrik Solberg"}'}
+    g = plugin()
+    req = {"metadata": {"user_api_key_hash": "k1"}, "messages": [{"role": "user", "content": "hi"}], "input": [call]}
+    asyncio.run(g.async_scan_request_attachments(req))
+    assert "Henrik" not in json.dumps(req)
+
+
+def test_short_names_that_are_not_ascii_are_masked():
+    import opami_guardrail as m
+    m_names = {"李明": "person.name.full"}
+    NAMES.update(m_names)
+    try:
+        doc = {"type": "document", "title": "李明", "source": {"type": "text", "data": "李明"}}
+        items = [{"type": "function_call", "call_id": "1", "name": "f", "arguments": '{"to": "李明", "cc": "ab"}'}]
+        g = plugin()
+        out = sent_on(g, {"input": items})["input"]
+        assert "李明" not in json.dumps(out, ensure_ascii=False) and '"ab"' in out[0]["arguments"]
+        out = sent_on(plugin(), {"messages": [{"role": "user", "content": [doc]}]}, ())["messages"]
+        assert "李明" not in json.dumps(out, ensure_ascii=False), out
+        g = plugin()
+        out = asyncio.run(g.apply_guardrail({"texts": ["李明"]}, {"metadata": {"user_api_key_hash": "k1"}, "mcp_tool_name": "f", "call_type": "call_mcp_tool"},
+                                            "response", NS(call_type="call_mcp_tool", model_call_details={})))
+        assert out["texts"] != ["李明"], out
+    finally:
+        del NAMES["李明"]
+
+
+def two_passes(g, request, texts):
+    """The scan and then LiteLLM's own call, on one request object, as the proxy does them."""
+    req = {"metadata": {"user_api_key_hash": "k1"}, **request}
+
+    async def go():
+        await g.async_scan_request_attachments(req)
+        sent = await g.apply_guardrail({"texts": texts(req)}, req, "request")
+        return sent["texts"]
+    return req, asyncio.run(go())
+
+
+def test_a_request_scanned_and_then_masked_has_one_label_table():
+    doc = {"type": "document", "source": {"type": "text", "data": "Marta Kowalczyk"}}
+    g = plugin()
+    req, sent = two_passes(g, {"messages": [{"role": "user", "content": [doc]}]}, lambda r: ["Henrik Solberg"])
+    marta = req["messages"][0]["content"][0]["source"]["data"]
+    assert sorted([sent[0], marta]) == ["[PERSON_1]", "[PERSON_2]"] and not g.first_pass, (sent, marta)
+    back = asyncio.run(g.apply_guardrail({"texts": [marta]}, req, "response"))["texts"]
+    assert back == ["Marta Kowalczyk"], back
+    assert "Marta" not in json.dumps(req), req  # LiteLLM logs the request after the answer
+    # an answer that comes without a second pass leaves the request masked too
+    g = plugin()
+    req = {"metadata": {"user_api_key_hash": "k1"}, "messages": [{"role": "user", "content": [json.loads(json.dumps(doc))]}]}
+    req["messages"][0]["content"][0]["source"]["data"] = "Marta Kowalczyk"
+
+    async def scan_then_answer():
+        await g.async_scan_request_attachments(req)
+        await g.apply_guardrail({"texts": ["ok then"]}, req, "response")
+    asyncio.run(scan_then_answer())
+    assert "Marta" not in json.dumps(req) and not g.first_pass, req
+    # a text LiteLLM reads after the scan is one the scan replaced already
+    out = {"type": "custom_tool_call_output", "call_id": "1", "output": "Marta Kowalczyk"}
+    g = plugin()
+    req, sent = two_passes(g, {"input": [out]}, lambda r: ["Henrik Solberg", r["input"][0]["output"]])
+    assert sorted(sent) == ["[PERSON_1]", "[PERSON_2]"] and req["input"][0]["output"] == sent[1], (sent, req)
+    back = asyncio.run(g.apply_guardrail({"texts": [sent[1]]}, req, "response"))["texts"]
+    assert back == ["Marta Kowalczyk"], back
+
+
+def test_the_originals_of_a_scan_are_forgotten():
+    import opami_guardrail as m
+    call = {"type": "function_call", "call_id": "1", "name": "f", "arguments": '{"to": "Henrik Solberg"}'}
+    ttl, m.SEEN_TTL = m.SEEN_TTL, 0.01
+    try:
+        async def go():
+            g = plugin()
+            req = {"metadata": {"user_api_key_hash": "k1"}, "input": [dict(call)]}
+            await g.async_scan_request_attachments(req)
+            assert len(g.first_pass) == 1
+            await asyncio.sleep(0.05)  # refused, cancelled or failed: nothing else comes
+            assert not g.first_pass
+            m.SEEN_TTL = 60
+            await g.async_scan_request_attachments(req)
+            await g.apply_guardrail({"texts": []}, req, "response")  # the answer
+            assert not g.first_pass
+        asyncio.run(go())
+    finally:
+        m.SEEN_TTL = ttl
+
+
+def test_a_custom_tool_call_without_a_type_is_masked():
+    call = {"id": "1", "custom": {"name": "g", "input": "mail Henrik Solberg"}}
+    out = sent_on(plugin(), {"messages": [{"role": "assistant", "tool_calls": [call]}]})["messages"]
+    assert "Henrik" not in json.dumps(out)
 
 
 if __name__ == "__main__":
